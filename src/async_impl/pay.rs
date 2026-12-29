@@ -8,7 +8,9 @@ use crate::model::NativeParams;
 use crate::model::ParamsTrait;
 use crate::model::RefundsParams;
 use crate::model::{BillTarType, BillType};
-use crate::notify::{NotifyHeaders, check_timestamp_skew, response_signature_headers};
+use crate::notify::{
+    NotifyHeaders, SignatureHeaderError, check_timestamp_skew, response_signature_headers,
+};
 use crate::pay::{PackagePrefix, ResponseVerify, WechatPay, WechatPayTrait};
 use crate::request::HttpMethod;
 use crate::response::AppResponse;
@@ -80,7 +82,113 @@ impl SignatureStatus {
     }
 }
 
-/// 发送请求并取回**未经处理**的应答。
+/// 有界读取 HTTP 响应体（异步版）：超过 `max_bytes` 立即中止读取并返回
+/// [`PayError::ResponseTooLarge`]，防止大报文或恶意网关导致 OOM。
+///
+/// 响应头已收到之后发生的读取错误必须归入 `Delivery::Processed`（绝不重试、且
+/// `may_have_taken_effect() == true`）：若 `reqwest::Error` 不带 `is_decode()` / `is_body()`
+/// 标记，兜底转成 [`PayError::BodyReadError`]。
+#[cfg(feature = "async")]
+async fn read_body_limited(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    strip_url_on_error: bool,
+) -> Result<Vec<u8>, PayError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(PayError::ResponseTooLarge {
+            limit: max_bytes,
+            actual: usize::try_from(len).ok(),
+        });
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut body = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        let err = if strip_url_on_error {
+            err.without_url()
+        } else {
+            err
+        };
+        if err.is_decode() || err.is_body() {
+            PayError::RequestError(err)
+        } else {
+            PayError::BodyReadError(err.to_string())
+        }
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(PayError::ResponseTooLarge {
+                limit: max_bytes,
+                actual: None,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// 有界读取 HTTP 响应体（同步版，见异步版本的说明）。
+///
+/// 同步版本**刻意不是 `async fn`**，与 [`sleep_for`] 同理。
+#[cfg(not(feature = "async"))]
+fn read_body_limited(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+    strip_url_on_error: bool,
+) -> Result<Vec<u8>, PayError> {
+    use std::io::Read;
+
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(PayError::ResponseTooLarge {
+            limit: max_bytes,
+            actual: usize::try_from(len).ok(),
+        });
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut body = Vec::with_capacity(initial_cap);
+    let mut limited = response.take((max_bytes as u64).saturating_add(1));
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = limited.read(&mut buf).map_err(|io_err| {
+            let fallback_msg = io_err.to_string();
+            if let Some(inner) = io_err.into_inner()
+                && let Ok(reqwest_err) = inner.downcast::<reqwest::Error>()
+            {
+                let reqwest_err = if strip_url_on_error {
+                    reqwest_err.without_url()
+                } else {
+                    *reqwest_err
+                };
+                if reqwest_err.is_decode() || reqwest_err.is_body() {
+                    return PayError::RequestError(reqwest_err);
+                }
+                return PayError::BodyReadError(reqwest_err.to_string());
+            }
+            PayError::BodyReadError(fallback_msg)
+        })?;
+        if read == 0 {
+            break;
+        }
+        if body.len().saturating_add(read) > max_bytes {
+            return Err(PayError::ResponseTooLarge {
+                limit: max_bytes,
+                actual: None,
+            });
+        }
+        body.extend_from_slice(&buf[..read]);
+    }
+    Ok(body)
+}
+
+/// 发送请求并取回**未经处理**的应答（响应体受 `max_response_bytes` 上限约束）。
 ///
 /// 微信支付在失败时返回**非 2xx 状态码** + `{"code","message","detail"}` 响应体，
 /// 而成功响应类型字段全是 `Option`，能把它照单全收 —— 所以调用方必须先看状态码再看
@@ -88,12 +196,15 @@ impl SignatureStatus {
 /// [`WechatPay::request`] 里按「先验签、后归一」的顺序做（验签必须优先于业务错误，
 /// 否则伪造的 4xx 信封会被当成微信的业务拒绝）。
 #[maybe_async_attr]
-async fn send_and_check(builder: RequestBuilder) -> Result<RawResponse, PayError> {
+async fn send_and_check(
+    builder: RequestBuilder,
+    max_response_bytes: usize,
+) -> Result<RawResponse, PayError> {
     let response = builder.send().await?;
     let status = response.status().as_u16();
-    // 头要先取出来：`bytes()` 会消费掉 response。
+    // 头要先取出来：读取 body 会消费掉 response。
     let headers = response.headers().clone();
-    let body = response.bytes().await?.to_vec();
+    let body = read_body_limited(response, max_response_bytes, false).await?;
     debug!(
         "status: {} request-id: {} body: {}",
         status,
@@ -229,7 +340,11 @@ impl WechatPay {
                 HttpMethod::PATCH => client.patch(full_url),
             };
 
-            let outcome = send_and_check(builder.headers(headers).body(body.to_owned())).await;
+            let outcome = send_and_check(
+                builder.headers(headers).body(body.to_owned()),
+                self.max_response_bytes,
+            )
+            .await;
 
             // ① 验签优先（见上面的顺序说明）。
             let outcome = match outcome {
@@ -320,7 +435,7 @@ impl WechatPay {
         // 密钥由 `request()` 在**发送前**确保（见那里的说明），这里只负责验签。
         let headers = match response_signature_headers(&raw.headers) {
             Ok(headers) => headers,
-            Err(missing) => {
+            Err(SignatureHeaderError::Missing(missing)) => {
                 if (500..600).contains(&raw.status) {
                     return Ok(SignatureStatus::Unsigned);
                 }
@@ -331,6 +446,14 @@ impl WechatPay {
                     "应答缺少签名头 {}（HTTP {}）—— 若链路上有代理 / CDN，\
                      请检查它们是否过滤了 Wechatpay-* 头；应答原文: {}",
                     missing.join(" / "),
+                    raw.status,
+                    crate::error::truncate_raw_body(&body),
+                )));
+            }
+            Err(SignatureHeaderError::Invalid(reason)) => {
+                let body = String::from_utf8_lossy(&raw.body);
+                return Err(PayError::VerifyError(format!(
+                    "{reason}（HTTP {}）；应答原文: {}",
                     raw.status,
                     crate::error::truncate_raw_body(&body),
                 )));
@@ -552,10 +675,11 @@ impl WechatPay {
             .map_err(|e| PayError::VerifyError(format!("非法 Referer: {e}")))?;
         headers.insert(REFERER, referer);
         let response = client.get(h5_url.as_ref()).headers(headers).send().await?;
-        // `text()` 会消费 response，request-id 要在它之前取。
+        // 读取 body 会消费 response，request-id 要在它之前取。
         let request_id = request_id_of(response.headers());
         let status = response.status();
-        let text = response.text().await?;
+        let body = read_body_limited(response, self.max_response_bytes, false).await?;
+        let text = String::from_utf8_lossy(&body);
         // 以前这里不看状态码：过期的 h5_url 或 CDN 错误页会被当成支付页去扫描，
         // 结果只报一个与真实原因无关的 `WeixinNotFound`。
         if !status.is_success() {
@@ -623,54 +747,67 @@ impl WechatPay {
     /// ⚠ 与其余端点相反的两点，都是官方明文规定的：
     /// * 账单文件的应答**不带签名头** ⇒ 本方法**跳过应答验签**，也**不能**声称内容已验签；
     ///   完整性必须由调用方用 `hash_type` / `hash_value`（SHA1）自行比对；
-    /// * 地址是**绝对的**且 5 分钟内有效 ⇒ 这里按官方给的地址**原样**请求（不套用网关前缀，
-    ///   否则就把请求发到了另一个 host）；地址必须落在 `/v3/` 之下、默认必须 https
-    ///   （只有调用方显式把客户端指向明文网关时才放行 http，见
-    ///   `crate::util::bill_download_path_and_query`）。
+    /// * 地址是**绝对的**且 5 分钟内有效 ⇒ 按官方给的地址请求，但强制校验白名单：
+    ///   必须在 `/v3/` 之下（禁止 `.` / `..`、userinfo `@`、`#` fragment），
+    ///   官方默认网关模式下只允许 `https://api.mch.weixin.qq.com` / `https://api2.mch.weixin.qq.com`
+    ///   （端口 443），自定义网关模式下只允许与已配置主/备网关完全同源。
     ///
+    /// 响应体受 [`WechatPay::max_bill_bytes`]（默认 32 MiB）约束，整请求超时使用
+    /// [`HttpTimeouts::bill_download`](crate::pay::HttpTimeouts::bill_download)（默认 60 秒）。
     /// 返回**原始字节**：`tar_type = Some(BillTarType::Gzip)` 时是 gzip 流，由调用方解压。
-    /// 非 2xx 会作为**未验签**的 `PayError::ApiError` 返回；下载失败直接重试即可
-    /// （本方法内部已按只读请求的重试策略重试）。
+    /// 非 2xx 会作为**未验签**的 `PayError::ApiError` 返回；传输层可重试失败与 429/5xx 会按
+    /// 只读请求策略重试，超限（[`PayError::ResponseTooLarge`]）与响应体读取中断不重试。
     #[maybe_async_attr]
     pub async fn download_bill(&self, download_url: &str) -> Result<Vec<u8>, PayError> {
-        let allow_plain_http = self.base_url().starts_with("http://");
-        let path_and_query =
-            crate::util::bill_download_path_and_query(download_url, allow_plain_http)?;
+        let gateways = self.configured_gateways();
+        let (parsed_url, path_and_query) =
+            crate::util::parse_and_validate_bill_download_url(download_url, &gateways)?;
         let policy = self.policy_for(RequestKind::Read);
         let max_attempts = policy.max_attempts();
         let mut attempt: u32 = 1;
 
         loop {
-            // 每次尝试重新签名(非 nonce + 新时间戳),签名串第二行用 path?query
-            let headers = self.build_header(HttpMethod::GET, path_and_query, "")?;
-            // ⚠ 只打印路径:下载地址的查询串里带 token,不能进日志。
-            // 绑定名带下划线不是笔误:`debug!` 在未启用 `debug-print` 时展开为空操作,
-            // 那时这个变量确实没被使用(见 `src/macros.rs`)。
-            let _path_only = path_and_query.split('?').next().unwrap_or_default();
+            // 每次尝试重新签名（新 nonce + 新时间戳），签名串第二行用 path?query
+            let headers = self.build_header(HttpMethod::GET, &path_and_query, "")?;
+            // ⚠ 只打印路径：下载地址的查询串里带 token，不能进日志。
+            // 绑定名带下划线不是笔误：`debug!` 在未启用 `debug-print` 时展开为空操作，
+            // 那时这个变量确实没被使用（见 `src/macros.rs`）。
+            let _path_only = parsed_url.path();
             debug!("download bill: {}", _path_only);
-            let response = self
+
+            let sent = self
                 .client
-                .get(download_url)
+                .get(parsed_url.clone())
                 .headers(headers)
+                .timeout(self.timeouts.bill_download)
                 .send()
                 .await
-                // `.without_url()`:地址里带 token,别让它经错误链进日志
-                .map_err(|err| PayError::RequestError(err.without_url()))?;
-            let status = response.status().as_u16();
-            let request_id = request_id_of(response.headers());
-            let body = response
-                .bytes()
-                .await
-                .map_err(|err| PayError::RequestError(err.without_url()))?
-                .to_vec();
+                // `.without_url()`：地址里带 token，别让它经错误链进日志
+                .map_err(|err| PayError::RequestError(err.without_url()));
 
-            if (200..300).contains(&status) {
-                return Ok(body);
-            }
-            // 非 2xx:官方用 JSON 错误信封(`{code,message}`)说明原因;这条应答没验签,如实标记
-            let err =
-                PayError::api_error_unverified(status, &String::from_utf8_lossy(&body), request_id);
-            // 分类只在「可重试」时有意义(`classify` 对无需重试的错误返回 `None`)
+            let outcome: Result<Vec<u8>, PayError> = match sent {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let request_id = request_id_of(response.headers());
+                    match read_body_limited(response, self.max_bill_bytes, true).await {
+                        Ok(body) if (200..300).contains(&status) => Ok(body),
+                        Ok(body) => Err(PayError::api_error_unverified(
+                            status,
+                            &String::from_utf8_lossy(&body),
+                            request_id,
+                        )),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
+            let err = match outcome {
+                Ok(body) => return Ok(body),
+                Err(err) => err,
+            };
+            // 分类只在「可重试」时有意义（`classify` 对无需重试的错误返回 `None`）；
+            // `ResponseTooLarge` 与 `BodyReadError` 归 `Delivery::Processed`，绝不重试。
             let delivery = classify(&err);
             let retry = delivery.is_some_and(|delivery| should_retry(delivery, RequestKind::Read));
             if !retry || attempt >= max_attempts {
@@ -932,6 +1069,10 @@ mod tests {
         assert_send(wechat_pay.jsapi_pay(JsapiParams::new("a", "O", 1.into(), "o".into())));
         assert_send(wechat_pay.fetch_platform_keys());
         assert_send(wechat_pay.refresh_platform_keys());
+        assert_send(wechat_pay.refresh_platform_keys_for_unknown_serial("0123456789ABCDEF"));
+        assert_send(wechat_pay.trade_bill("2026-09-28", crate::model::BillType::Success, None));
+        assert_send(wechat_pay.download_bill("https://api.mch.weixin.qq.com/v3/billdownload/file"));
+        assert_send(wechat_pay.get_weixin("https://wx.tenpay.com/demo", "https://example.com"));
     }
 
     #[tokio::test]

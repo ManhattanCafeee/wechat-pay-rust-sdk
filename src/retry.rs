@@ -264,7 +264,9 @@ pub(crate) fn classify(err: &PayError) -> Option<Delivery> {
         // [`PayError::may_have_taken_effect`] 那套取舍要避免的方向。
         PayError::VerifyError(_)
         | PayError::UnknownPlatformSerial(_)
-        | PayError::StaleNotify(_) => Some(Delivery::Processed),
+        | PayError::StaleNotify(_)
+        | PayError::ResponseTooLarge { .. }
+        | PayError::BodyReadError(_) => Some(Delivery::Processed),
     }
 }
 
@@ -495,5 +497,25 @@ mod tests {
         // 判成 false 会让调用方以为「没发生」，进而可能重复下单。
         let parse_error = serde_json::from_str::<i32>("not json").expect_err("应当解析失败");
         assert!(PayError::JsonError(parse_error).may_have_taken_effect());
+    }
+
+    #[test]
+    fn response_too_large_and_body_read_error_never_retry_and_may_have_taken_effect() {
+        let too_large = PayError::ResponseTooLarge {
+            limit: 1024,
+            actual: Some(2048),
+        };
+        assert_eq!(too_large.kind(), crate::error::ErrorKind::Local);
+        assert_eq!(classify(&too_large), Some(Delivery::Processed));
+        assert!(too_large.may_have_taken_effect());
+
+        let body_err = PayError::BodyReadError("unexpected eof".into());
+        assert_eq!(body_err.kind(), crate::error::ErrorKind::Network);
+        assert_eq!(classify(&body_err), Some(Delivery::Processed));
+        assert!(body_err.may_have_taken_effect());
+
+        for kind in [RequestKind::Read, RequestKind::Write, RequestKind::Refund] {
+            assert!(!should_retry(Delivery::Processed, kind));
+        }
     }
 }

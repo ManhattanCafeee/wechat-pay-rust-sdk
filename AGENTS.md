@@ -86,19 +86,21 @@ send_and_check(builder)              ← 只发请求，取回 (status, headers,
   abort 丢弃时手动复位不会执行，标记会永久为真。
   等待预算默认 2 秒（`cert::DEFAULT_KEY_REFRESH_WAIT`），可用 `WechatPay::with_key_refresh_wait`
   覆盖（`Duration::ZERO` = 不等待）；等超预算的等待者拿到 `UnknownPlatformSerial`。
-- 未知 serial → `refresh_platform_keys_for_unknown_serial()`（**60s 成功窗口** + 单飞）后**重验**：
+- 未知 serial → `refresh_platform_keys_for_unknown_serial()`（**格式校验 + 60s 成功冷却 / 5s→60s 失败指数退避** + 单飞）后**重验**：
   复用已缓冲的响应，**绝不重发业务请求**。该方法**公开**：回调验签拿到
   `UnknownPlatformSerial` 时也用它（回调的 serial 是未鉴权输入，不带限流的
-  `refresh_platform_keys()` 会被伪造 serial 变成放大器）。⚠ 刷新失败必须**归一成
+  `refresh_platform_keys()` 会被伪造 serial 变成放大器；非 `PUB_KEY_ID_` 的非十六进制 / 空串 / 超长串
+  会在抢锁前零外发直接拒绝）。⚠ 刷新失败必须**归一成
   `UnknownPlatformSerial`**：那个错误来自另一条请求，若以原类型逃进业务请求的失败分类，
   可重试类会**重发已收到应答的写请求**，4xx 类会让调用方以为「确定没受理」。
 - ⚠ 两条**顺序**上的不变量（都是窄窗口竞态，改回去不会立刻报错但会偶发/永久失效）：
-  ① 限流判断必须在**抢到单飞标记之后**做 —— 先读 `in_flight` 再判断，会让等待者读到别人
+  ① 成功冷却与失败退避判断都必须在**抢到单飞标记之后**做 —— 先读 `in_flight` 再判断，会让等待者读到别人
   刚写入的时间戳，被误判成「刚刷新过」而拿到虚假的 `UnknownPlatformSerial`；
   ② `set_platform_keys` 里 `static_keys` 的置位必须与写索引在**同一个写锁临界区**内 ——
   先放锁再置位会留下「索引已是调用方密钥、标记还说不是静态模式」的窗口，
   此刻飞行中的拉取会通过复查并覆盖用户密钥（静态模式下不再自动拉取 ⇒ 公钥模式永久失效）。
-  限流窗口也只在**成功**后计（失败烧掉窗口会让一次瞬时故障拖死随后一分钟的验签）。
+  成功窗口（60s）与失败退避窗口（5s→10s→20s→40s→60s，任意一次刷新成功即清零）分开计时：
+  既避免一次瞬时抖动锁死一分钟，又封死纯公钥新商户误开双表模式时的公网放大路径。
 - 安装前在写锁内**复查**静态密钥模式：`set_platform_keys` / `with_platform_public_key` 与一次
   飞行中的拉取撞上时，覆盖用户密钥是不可逆的（`static_keys` 只挡「发起」，挡不住「安装」）。
 - **`GET /v3/certificates` 的应答一律自校验**（`ResponseCheck::CertificateSelfCheck`，公开的
@@ -183,8 +185,8 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features async -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-cargo test                     # lib 20 passed / 14 ignored + offline 89 passed
-cargo test --features async    # lib 21 passed / 7 ignored + offline 89 passed
+cargo test                     # lib 24 passed / 14 ignored + offline 102 passed
+cargo test --features async    # lib 25 passed / 7 ignored + offline 102 passed
 cargo check -p example
 
 # MSRV 作业（1.89.0）
@@ -217,8 +219,14 @@ cargo +1.89.0 check --all-targets
 `CertificateSelfCheck` —— 普通端点照抄邻居即可。
 ⚠ **例外：账单下载**（`download_bill`）按官方明文**跳过验签**，因此它**不走 `request()`**：
 地址是绝对的（不能拼 `base_url`）、也不需要平台密钥（不能触发 `ensure_keys()`），
-签名串第二行取官方的 `path?query`（`util::bill_download_path_and_query` 负责拆解与放行规则：
-必须在 `/v3/` 之下、默认只接受 https）。它的响应体是**原始字节**（可能是 gzip 流）。
+签名串第二行取官方的 `path?query`（`util::parse_and_validate_bill_download_url` 负责解析与白名单校验：
+必须在 `/v3/` 之下、禁止 `@` userinfo / `#` / `.` / `..`，官方模式仅允许 `https://api.mch.weixin.qq.com` 与
+`https://api2.mch.weixin.qq.com` 443 端口，自定义网关模式仅允许与已配置网关完全同源）。
+它的响应体是**原始字节**（可能是 gzip 流），走独立的 `HttpTimeouts::bill_download`（默认 60s）与
+`max_bill_bytes`（默认 32 MiB）；常规 API 应答与 `get_weixin` 同样走双模式有界读取 `read_body_limited`
+（默认 2 MiB，超限返回 `PayError::ResponseTooLarge`）。
+HTTP 客户端默认禁用 3xx 重定向并在非明文 `http://` 网关下强制 `https_only(true)`（`with_base_url` /
+`with_base_urls` / `with_timeouts` 均按当前网关联动重建）。
 
 ### 双模式写法（改 `src/async_impl/` 时最先看这段）
 
@@ -332,11 +340,11 @@ cargo +1.89.0 check --all-targets
 | 纯逻辑单测 | `src/pay.rs`、`src/retry.rs`、`src/util.rs`、`src/pay_type.rs`、`src/cert.rs`、`src/async_impl/pay.rs` 的 `#[cfg(test)]` | 同上，默认执行 | 无 |
 | 在线冒烟 | 同上文件里的 `#[ignore]` | `cargo test --lib -- --ignored` | 真实凭证 + 公网 + 仓库根 PEM fixture |
 
-**精确计数（单次运行）**：`cargo test` → lib **20 passed / 14 ignored**，offline **89 passed**；
-`cargo test --features async` → lib **21 passed / 7 ignored**，offline **89 passed**。
+**精确计数（单次运行）**：`cargo test` → lib **24 passed / 14 ignored**，offline **102 passed**；
+`cargo test --features async` → lib **25 passed / 7 ignored**，offline **102 passed**。
 
-- offline 的 89 = 87 个 `dual_test!` + 2 个顶层 `#[test]`（`refund_uses_a_separate_minute_scaled_policy`、
-  `public_types_are_send_and_sync`）。可复现：`grep -c '^dual_test! {' tests/offline.rs` → 87。
+- offline 的 102 = 100 个 `dual_test!` + 2 个顶层 `#[test]`（`refund_uses_a_separate_minute_scaled_policy`、
+  `public_types_are_send_and_sync`）。可复现：`grep -c '^dual_test! {' tests/offline.rs` → 100。
 - lib 的 async 多一个用例：`src/async_impl/pay.rs::public_futures_are_send`（`cfg(feature = "async")`）；
   `src/pay.rs::gateway_rotation_cycles_through_the_primary_and_backups` 两种模式都会跑。
 - 模式相关的单测要成对写：`src/cert.rs::refresh_failure_does_not_fail_requests_when_a_static_key_remains`

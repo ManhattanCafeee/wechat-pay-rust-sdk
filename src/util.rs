@@ -147,42 +147,159 @@ pub(crate) fn is_bill_date(value: &str) -> bool {
             .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
 }
 
-/// 从账单下载地址里取出**参与签名的 `path?query`**，并顺手挡掉两类地址。
-///
-/// `download_url` 来自「申请交易账单」的应答（该应答本身验签通过），但地址会被原样请求，
-/// 因此这里仍需两条约束：
-/// * **必须在 `/v3/` 之下** —— 官方给的地址就是 `/v3/billdownload/file?token=…`；少了这条，
-///   一旦调用方在「关闭验签」模式（本地 mock）下把任意地址透传进来，本方法就等于一个
-///   「给任意 URL 签名」的工具；
-/// * **默认只接受 https** —— 只有调用方显式把客户端指向明文网关（`base_url` 是 `http://`，
-///   本地联调）时才放行 http。
-pub(crate) fn bill_download_path_and_query(
-    url: &str,
-    allow_plain_http: bool,
-) -> Result<&str, PayError> {
-    let rest = if let Some(rest) = url.strip_prefix("https://") {
-        rest
-    } else if allow_plain_http {
-        url.strip_prefix("http://").ok_or_else(|| {
-            PayError::VerifyError(format!("账单下载地址必须是 http(s) 绝对地址: {url}"))
-        })?
+/// 微信支付官方允许的账单下载域名白名单（官方默认网关模式）。
+const OFFICIAL_WECHAT_PAY_HOSTS: [&str; 2] = ["api.mch.weixin.qq.com", "api2.mch.weixin.qq.com"];
+
+/// 将 URL 脱敏后再拼入报错消息：
+/// * 剥离 `#fragment` 与 `?query`（避免泄漏 `token=`）；
+/// * 剥离 authority 中的 `userinfo@`（避免 `user:secret@host` 认证凭据进入日志）；
+/// * 转义控制字符、空白字符与反斜杠（防止 CRLF 日志注入或原始控制字节透传）。
+fn redact_url_for_error(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let (base, had_query) = match without_fragment.split_once('?') {
+        Some((prefix, _)) => (prefix, true),
+        None => (without_fragment, false),
+    };
+    let redacted_userinfo = if let Some((scheme, rest)) = base.split_once("://") {
+        let (authority, tail) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            format!("{scheme}://<redacted>@{host_port}{tail}")
+        } else {
+            base.to_string()
+        }
     } else {
-        return Err(PayError::VerifyError(format!(
-            "账单下载地址必须是 https 绝对地址: {url}"
-        )));
+        base.to_string()
     };
-    let Some((_host, path_and_query)) = rest.split_once('/') else {
+    let mut sanitized = String::with_capacity(redacted_userinfo.len());
+    for ch in redacted_userinfo.chars() {
+        if ch.is_control() || ch.is_whitespace() || ch == '\\' {
+            sanitized.extend(ch.escape_default());
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    if had_query {
+        sanitized.push_str("?<redacted>");
+    }
+    sanitized
+}
+
+/// 拆出 URL 的规范 `(scheme, host, port)`，用于网关同源校验。
+fn url_origin(parsed: &reqwest::Url) -> Option<(String, String, u16)> {
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+/// 校验并解析账单下载地址，返回**可直接发请求的 [`reqwest::Url`]** 与**参与签名的 `path?query`**。
+///
+/// `download_url` 来自「申请交易账单」的应答，但会被原样带商户签名请求，因此强制执行以下约束：
+/// * **禁止控制字符、空白、反斜杠、`@` userinfo 与 `#` fragment** —— 阻断
+///   `https://api.mch.weixin.qq.com@evil.example/v3/...` 这类 URL 解析绕过；
+/// * **必须在 `/v3/` 之下且不含 `.` / `..` 路径段** —— 防止路径穿越或变成「给任意 URL 签名」；
+/// * **Origin（scheme + host + port）白名单**：
+///   * 官方默认网关模式（已配置网关全为官方微信 HTTPS 域名）：只允许 `https` 且 host 属于
+///     `api.mch.weixin.qq.com` / `api2.mch.weixin.qq.com`（端口 443）；
+///   * 自定义网关 / 联调模式（例如 `with_base_url("http://127.0.0.1:...")`）：只允许与已配置的
+///     主域名或备域名**完全同源**（scheme、host、port 全部一致）。
+///
+/// 返回解析后的 `reqwest::Url`，调用方直接传给 `client.get(parsed_url)`，确保校验目标与
+/// 实际发出的请求之间不存在解析器差异。错误消息不回显查询串，避免泄漏 `token=`。
+pub(crate) fn parse_and_validate_bill_download_url(
+    url: &str,
+    configured_gateways: &[&str],
+) -> Result<(reqwest::Url, String), PayError> {
+    let safe_url = redact_url_for_error(url);
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
         return Err(PayError::VerifyError(format!(
-            "账单下载地址缺少路径: {url}"
-        )));
-    };
-    let path_and_query = &rest[rest.len() - path_and_query.len() - 1..];
-    if !path_and_query.starts_with("/v3/") {
-        return Err(PayError::VerifyError(format!(
-            "账单下载地址必须在 /v3/ 之下: {url}"
+            "账单下载地址包含非法字符: {safe_url}"
         )));
     }
-    Ok(path_and_query)
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| PayError::VerifyError(format!("账单下载地址不是合法绝对 URL: {safe_url}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址不允许包含用户信息: {safe_url}"
+        )));
+    }
+    if parsed.fragment().is_some() {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址不允许包含 fragment: {safe_url}"
+        )));
+    }
+
+    let Some(target_origin) = url_origin(&parsed) else {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址缺少合法协议或主机名: {safe_url}"
+        )));
+    };
+    if !matches!(target_origin.0.as_str(), "https" | "http") {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址仅支持 http(s): {safe_url}"
+        )));
+    }
+
+    // 在规范化前的原始路径里检查 `.` / `..` 段，防止 `/v3/../admin` 等穿越尝试。
+    let raw_after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_default();
+    let Some((_, raw_path_and_query)) = raw_after_scheme.split_once('/') else {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址缺少路径: {safe_url}"
+        )));
+    };
+    let raw_path = raw_path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    if raw_path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址不允许包含相对路径段: {safe_url}"
+        )));
+    }
+    if !parsed.path().starts_with("/v3/") {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址必须在 /v3/ 之下: {safe_url}"
+        )));
+    }
+
+    let gateway_origins: Vec<(String, String, u16)> = configured_gateways
+        .iter()
+        .filter_map(|gw| reqwest::Url::parse(gw).ok())
+        .filter_map(|u| url_origin(&u))
+        .collect();
+    let is_official_mode = !gateway_origins.is_empty()
+        && gateway_origins.iter().all(|(scheme, host, port)| {
+            scheme == "https" && OFFICIAL_WECHAT_PAY_HOSTS.contains(&host.as_str()) && *port == 443
+        });
+
+    let origin_allowed = if is_official_mode {
+        target_origin.0 == "https"
+            && OFFICIAL_WECHAT_PAY_HOSTS.contains(&target_origin.1.as_str())
+            && target_origin.2 == 443
+    } else {
+        gateway_origins.contains(&target_origin)
+    };
+    if !origin_allowed {
+        return Err(PayError::VerifyError(format!(
+            "账单下载地址主机或协议不在允许白名单内: {safe_url}"
+        )));
+    }
+
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    Ok((parsed, path_and_query))
 }
 
 #[cfg(test)]
@@ -213,32 +330,68 @@ mod tests {
     }
 
     #[test]
-    fn bill_download_url_must_be_v3_and_https() {
-        assert_eq!(
-            super::bill_download_path_and_query(
-                "https://api.mch.weixin.qq.com/v3/billdownload/file?token=abc",
-                false
-            )
-            .expect("官方地址应当被接受"),
-            "/v3/billdownload/file?token=abc"
-        );
-        // 明文 http:只有调用方把客户端指向明文网关(本地联调)时才放行
-        let plain = "http://127.0.0.1:9817/v3/billdownload/file?token=abc";
-        assert!(super::bill_download_path_and_query(plain, false).is_err());
-        assert_eq!(
-            super::bill_download_path_and_query(plain, true).expect("联调网关应当可用"),
-            "/v3/billdownload/file?token=abc"
-        );
-        // 非 /v3/ 之下的地址一律拒绝(否则本方法成了「给任意 URL 签名」的工具)
+    fn bill_download_url_enforces_v3_https_and_host_allowlist() {
+        let official = ["https://api.mch.weixin.qq.com"];
+        // 官方模式：主备两个官方域名均允许
+        for url in [
+            "https://api.mch.weixin.qq.com/v3/billdownload/file?token=abc",
+            "https://api2.mch.weixin.qq.com/v3/billdownload/file?token=abc",
+        ] {
+            let (_, pq) = super::parse_and_validate_bill_download_url(url, &official)
+                .expect("官方地址应当被接受");
+            assert_eq!(pq, "/v3/billdownload/file?token=abc");
+        }
+
+        // 官方模式：拒绝第三方域名、明文 HTTP、userinfo @ 欺骗、控制字符、非默认端口、路径穿越、fragment
         for bad in [
-            "https://evil.example.com/steal",
+            "https://evil.example.com/v3/billdownload/file?token=secret123",
+            "https://user:secret_pass@evil.example.com/v3/billdownload/file?token=secret123",
+            "https://api.mch.weixin.qq.com@evil.example.com/v3/billdownload/file?token=secret123",
+            "https://api.mch.weixin.qq.com/v3/billdownload/file\r\nInjected: 1?token=secret123",
+            "https://api.mch.weixin.qq.com/v3\\billdownload/file?token=secret123",
+            "https://api.mch.weixin.qq.com:8443/v3/billdownload/file?token=secret123",
+            "http://api.mch.weixin.qq.com/v3/billdownload/file?token=secret123",
+            "https://api.mch.weixin.qq.com/v3/../admin?token=secret123",
+            "https://api.mch.weixin.qq.com/v3/billdownload/file?token=secret123#frag",
             "https://api.mch.weixin.qq.com/",
             "https://api.mch.weixin.qq.com",
             "not-a-url",
         ] {
+            let err = super::parse_and_validate_bill_download_url(bad, &official)
+                .expect_err(&format!("{bad} 不该被接受"));
+            let rendered = err.to_string();
             assert!(
-                super::bill_download_path_and_query(bad, false).is_err(),
-                "{bad} 不该被接受"
+                !rendered.contains("secret123"),
+                "错误消息不得泄漏 token 查询参数: {rendered}"
+            );
+            assert!(
+                !rendered.contains("secret_pass"),
+                "错误消息不得泄漏 userinfo 凭据: {rendered}"
+            );
+            assert!(
+                !rendered.chars().any(|c| c.is_control()),
+                "错误消息不得包含原始控制字符: {rendered:?}"
+            );
+        }
+
+        // 自定义联调网关模式：只允许与配置网关完全同源（scheme + host + port）
+        let local = ["http://127.0.0.1:9817"];
+        let (_, pq) = super::parse_and_validate_bill_download_url(
+            "http://127.0.0.1:9817/v3/billdownload/file?token=abc",
+            &local,
+        )
+        .expect("同源联调网关应当可用");
+        assert_eq!(pq, "/v3/billdownload/file?token=abc");
+
+        for bad_local in [
+            "http://127.0.0.1:9999/v3/billdownload/file?token=abc",
+            "http://169.254.169.254/v3/billdownload/file?token=abc",
+            "https://127.0.0.1:9817/v3/billdownload/file?token=abc",
+            "https://api.mch.weixin.qq.com/v3/billdownload/file?token=abc",
+        ] {
+            assert!(
+                super::parse_and_validate_bill_download_url(bad_local, &local).is_err(),
+                "{bad_local} 不应跨越联调网关白名单"
             );
         }
     }

@@ -4,6 +4,63 @@
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-28
+
+### 破坏性变更
+
+- **`PayError` 新增两个变体**：
+  - `PayError::ResponseTooLarge { limit: usize, actual: Option<usize> }`（`ErrorKind::Local`，
+    `Delivery::Processed` —— 不重试且 `may_have_taken_effect() == true`）：常规 API 应答、
+    账单下载与 `get_weixin` 页面超出字节数上限时立即中止读取并返回此错误，防止 OOM。
+  - `PayError::BodyReadError(String)`（`ErrorKind::Network`，`Delivery::Processed`）：
+    同步模式 `std::io::Read` 或异步模式 `response.chunk().await` 在读取已开始返回的响应体时出错，
+    且无法映射为带 `is_decode()` / `is_body()` 标记的 `reqwest::Error` 时的统一兜底错误，
+    保证同步与异步模式下「响应体读一半断连绝不重试（含只读接口）、且可能已生效」的不变量一致。
+  - 对 `PayError` 做穷尽 `match` 的代码需要补分支（使用 `kind()` 做三层归类则无需改动）。
+- **`HttpTimeouts` 新增公开字段 `bill_download: Duration`**（默认 `DEFAULT_BILL_DOWNLOAD_TIMEOUT = 60s`）：
+  使用 `..HttpTimeouts::default()` 的代码不受影响；全字段字面量构造的代码需要补齐该字段。
+
+### 新增
+
+- **有界响应体读取与上限配置**：
+  - `DEFAULT_MAX_RESPONSE_BYTES`（2 MiB）+ `WechatPay::with_max_response_bytes` / `max_response_bytes`
+    （覆盖常规 API 应答与 `get_weixin` 页面）；
+  - `DEFAULT_MAX_BILL_BYTES`（32 MiB）+ `WechatPay::with_max_bill_bytes` / `max_bill_bytes`
+    （覆盖 `download_bill`）；
+  - `DEFAULT_BILL_DOWNLOAD_TIMEOUT`（60s）+ `HttpTimeouts::bill_download`（单次请求覆盖超时，
+    避免大账单被 10s 常规请求超时截断）。
+- **可失败构造入口**：新增 `WechatPay::try_from_config` 与 `WechatPay::try_with_timeouts`，
+  在 HTTP 客户端初始化失败时返回 `PayError::RequestError` 而不是 panic（原有 `from_config` /
+  `with_timeouts` 保留并委托给它们）。
+- **未知 `serial` 刷新防放大常量**：`cert::UNKNOWN_SERIAL_FAILURE_BASE_COOLDOWN_SECS`（5s）、
+  `cert::UNKNOWN_SERIAL_FAILURE_MAX_COOLDOWN_SECS`（60s）、`cert::MAX_PLATFORM_CERT_SERIAL_LEN`（64）。
+
+### 行为变更
+
+- **HTTP 客户端默认禁止 3xx 重定向并启用 `https_only(true)`**：
+  微信支付官方 API 不使用重定向，显式配置 `reqwest::redirect::Policy::none()` 阻断 307/308
+  把带 `Authorization` 签名头或 `?token=` 的请求转发到第三方或内网；默认构造及纯 `https://`
+  网关启用 `https_only(true)`，仅在通过 `with_base_url` / `with_base_urls` 配置了 `http://`
+  联调/mock 地址时放行明文 HTTP（且 `with_timeouts` 会保留该状态）。
+- **`download_bill` 增加 Host/Origin 白名单与防绕过校验**：
+  官方默认网关模式下只允许 `https://api.mch.weixin.qq.com` 与 `https://api2.mch.weixin.qq.com`
+  （端口 443）；自定义网关模式下只允许与已配置主/备网关完全同源。同时拒绝含 `@` userinfo、
+  `#` fragment、反斜杠、控制字符及 `.` / `..` 路径段的 URL，且报错信息不再回显 `?token=` 查询参数。
+- **`refresh_platform_keys_for_unknown_serial` 严格校验 `serial` 并启用失败指数退避**：
+  非 `PUB_KEY_ID_` 的序列号必须为 `1..=64` 位 ASCII 十六进制串，非法串零外发直接拒绝；
+  刷新连续失败时进入 `5s → 10s → 20s → 40s → 60s` 指数退避冷却（任意一次刷新成功后清零），
+  封死纯公钥新商户误开双表模式时被公网回调无限放大 `/v3/certificates` 的路径。
+- **签名头解析严格拒绝空值与重复头**：
+  `NotifyHeaders::from_pairs` 与出站应答签名头提取（改用 `HeaderMap::get_all`）对空串、纯空白
+  及同名重复 `Wechatpay-*` 头一律返回 `PayError::VerifyError`（5xx 完全缺头仍放行并标 `[未验签]`，
+  但带畸形/重复签名头一律拒绝）；`PlatformKeys::verify_notify_at` 同步兜底拒绝直接构造的空白头。
+
+### 修复
+
+- **`download_bill` 传输层可重试错误纳入只读重试循环**：此前 `.send()` 网络失败直接早退，
+  未经过只读重试策略；现在与非 2xx 统一按 `classify` + `should_retry(_, RequestKind::Read)` 处置
+  （`ResponseTooLarge` 与 `BodyReadError` 归 `Delivery::Processed` 绝不重试）。
+
 ## [0.4.0] - 2026-10-19
 
 > **首个以 `wechatpay-v3` 发布到 crates.io 的版本。** 本仓库是 `wechat-pay-rust-sdk` 的独立 fork

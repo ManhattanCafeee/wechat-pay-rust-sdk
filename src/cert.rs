@@ -54,12 +54,49 @@ pub const REFRESH_INTERVAL_SECS: i64 = 12 * 60 * 60;
 /// 由**未知 `Wechatpay-Serial`** 触发的刷新，在**成功**之后至少间隔这么多秒。
 ///
 /// 伪造一个 serial 就能触发刷新，而 `GET /v3/certificates` 是官方要求「至少每 12 小时」
-/// 的接口 —— 没有这道闸，应答验签本身就成了可被外部触发的流量放大器。
+/// 的接口 —— 没有这道闸，应答验签与回调验签都会变成可被外部触发的流量放大器。
 ///
-/// ⚠ 窗口只在**成功**后计（见 `refresh_platform_keys_for_unknown_serial`）：一次瞬时失败
-/// 不该让随后一分钟内所有需要验签的应答都失败。代价是刷新**持续**失败时（例如证书权限
-/// 配错），未知 serial 会按请求频率重试证书接口 —— 那种情况下业务本身已经在报错。
+/// 若刷新**失败**，不会直接烧掉 60s 成功窗口，而是进入独立的短时指数退避冷却
+/// （[`UNKNOWN_SERIAL_FAILURE_BASE_COOLDOWN_SECS`] 起步，5s → 10s → 20s → 40s → 60s 封顶，
+/// 成功后清零）：既允许瞬时网络抖动较快恢复，又彻底阻断持续失败时（例如纯公钥新商户
+/// 误配灰度双表模式）被公网伪造回调无限放大外发请求。
 pub const UNKNOWN_SERIAL_REFRESH_MIN_INTERVAL_SECS: i64 = 60;
+
+/// 未知 `Wechatpay-Serial` 触发刷新**失败**后的初始退避冷却（秒）：5s。
+///
+/// 连续失败时按 2 的幂增长（5s → 10s → 20s → 40s → 60s），封顶见
+/// [`UNKNOWN_SERIAL_FAILURE_MAX_COOLDOWN_SECS`]；任意一次刷新成功后清零。
+pub const UNKNOWN_SERIAL_FAILURE_BASE_COOLDOWN_SECS: i64 = 5;
+
+/// 未知 `Wechatpay-Serial` 触发刷新**连续失败**的退避冷却上限（秒）：60s。
+pub const UNKNOWN_SERIAL_FAILURE_MAX_COOLDOWN_SECS: i64 = 60;
+
+/// 平台证书序列号允许的最大长度（ASCII 十六进制字符数）。
+///
+/// 微信平台证书 X.509 序列号固定为非空十六进制串（通常 40 位）；留出余量至 64 位以兼容
+/// 更长的 X.509 序列号，同时在发往 `/v3/certificates` 前拦截空串、超长串与非十六进制伪造值。
+pub const MAX_PLATFORM_CERT_SERIAL_LEN: usize = 64;
+
+/// 校验平台证书序列号的基本格式：非空、长度不超过 [`MAX_PLATFORM_CERT_SERIAL_LEN`]，
+/// 且全部为 ASCII 十六进制字符。
+pub(crate) fn is_valid_platform_cert_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= MAX_PLATFORM_CERT_SERIAL_LEN
+        && serial.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 根据连续失败次数计算未知 serial 刷新的失败退避冷却时长（秒）。
+///
+/// `0 => 0`，`1 => 5`，`2 => 10`，`3 => 20`，`4 => 40`，`>= 5 => 60`。
+pub(crate) fn unknown_serial_failure_cooldown_secs(consecutive_failures: u32) -> i64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    UNKNOWN_SERIAL_FAILURE_BASE_COOLDOWN_SECS
+        .saturating_mul(1i64 << shift)
+        .min(UNKNOWN_SERIAL_FAILURE_MAX_COOLDOWN_SECS)
+}
 
 /// 等待并发刷新结束时的轮询间隔（单次等待的上限；总预算见 [`DEFAULT_KEY_REFRESH_WAIT`]）。
 const REFRESH_WAIT_INTERVAL: Duration = Duration::from_millis(200);
@@ -352,13 +389,18 @@ impl WechatPay {
         self.fetch_and_install_keys().await
     }
 
-    /// 遇到未知 `Wechatpay-Serial` 时的刷新入口：**60s 最小间隔 + 单飞**。
+    /// 遇到未知 `Wechatpay-Serial` 时的刷新入口：**格式校验 + 60s 成功冷却 / 5s→60s 失败退避 + 单飞**。
     ///
     /// 出站应答的验签由 SDK 内部走这条路；**回调验签**拿到
     /// [`PayError::UnknownPlatformSerial`] 时也应当调它，而不是
     /// [`WechatPay::refresh_platform_keys`] —— 回调里的 serial 是未鉴权输入，
     /// 伪造一个就能触发刷新，没有限流等于把 `/v3/certificates`（官方要求 12 小时一次的
     /// 接口）变成可被外部触发的放大器。
+    ///
+    /// * `PUB_KEY_ID_…`（微信支付公钥）与非法格式（空串、超长、非十六进制）会在发起网络请求前
+    ///   直接被拒，零外发；
+    /// * 刷新成功进入 60s 冷却；持续失败进入 `5s → 10s → 20s → 40s → 60s` 指数退避冷却
+    ///   （任意一次成功后清零）。
     ///
     /// 返回 `Ok` 只表示刷新流程结束（也可能由并发的另一次刷新完成）：调用方应重新取
     /// [`WechatPay::platform_keys`] 快照再验一次，仍未知就按「轮换尚未完成」处理。
@@ -376,15 +418,22 @@ impl WechatPay {
                  请用 add_static_platform_key（或 with_platform_public_key）注入这把公钥后重试"
             )));
         }
+        // 平台证书序列号固定为非空 ASCII 十六进制串（通常 40 位）：在抢单飞锁与发请求之前拦掉
+        // 空串、超长串或含非法字符的伪造 serial，避免公网垃圾流量触发外发请求。
+        if !is_valid_platform_cert_serial(serial) {
+            return Err(PayError::UnknownPlatformSerial(format!(
+                "{serial}:非法的平台证书序列号格式（应为 1..={MAX_PLATFORM_CERT_SERIAL_LEN} 位十六进制串），已跳过刷新"
+            )));
+        }
         if !self.auto_refresh_keys() {
             return Err(PayError::UnknownPlatformSerial(format!(
                 "{serial}:当前客户端使用调用方提供的密钥（公钥模式 / set_platform_keys），\
                  不会自动拉取平台证书"
             )));
         }
-        // ⚠ 顺序：**先抢单飞标记**，再判断限流。反过来的话，等待者可能「读 `in_flight`
-        // 时还没人刷、判断限流时却读到了别人刚写入的时间戳」，被误判成「刚刷新过」而拿到
-        // 一个虚假的 `UnknownPlatformSerial`（窄窗口，但会让并发用例偶发变红）。
+        // ⚠ 顺序：**先抢单飞标记**，再判断限流（成功冷却 + 失败退避）。反过来的话，等待者可能
+        // 「读 `in_flight` 时还没人刷、判断限流时却读到了别人刚写入的时间戳」，被误判成「刚刷新过」
+        // 而拿到一个虚假的 `UnknownPlatformSerial`（窄窗口，但会让并发用例偶发变红）。
         let Some(_guard) = RefreshGuard::acquire(&self.key_refresh) else {
             // 已经有人在刷：等它结束（它成功的话索引里就有这个 serial 了），不做限流判断 ——
             // 等同伴不算「刚刷新过」。
@@ -404,15 +453,42 @@ impl WechatPay {
                  已跳过重复刷新（等微信的证书更新后再试）"
             )));
         }
+        let failures = self
+            .key_refresh
+            .consecutive_unknown_serial_failures
+            .load(Ordering::SeqCst);
+        if failures > 0 {
+            let last_failure = self
+                .key_refresh
+                .last_unknown_serial_failure
+                .load(Ordering::SeqCst);
+            let cooldown = unknown_serial_failure_cooldown_secs(failures);
+            if last_failure != 0 && now.saturating_sub(last_failure) < cooldown {
+                return Err(PayError::UnknownPlatformSerial(format!(
+                    "{serial}:平台证书刷新已连续失败 {failures} 次，退避冷却 {cooldown}s 内已跳过重复刷新"
+                )));
+            }
+        }
         let result = self.fetch_and_install_keys_once().await;
-        // ⚠ 只在**成功**后计窗口：一次瞬时失败（网络抖动、上游 5xx）不该让随后一分钟内所有
-        // 需要验签的应答都失败 —— 下一批请求应当能立刻再试。代价是刷新**持续**失败时，
-        // 未知 serial 会按请求频率重试证书接口；那种情况下业务本身已经在报错，可观测性足够，
-        // 而「一次失败 = 一分钟全挂」的代价更常见也更难受。
+        let finished = crate::util::now_unix_secs();
         if result.is_ok() {
             self.key_refresh
                 .last_unknown_serial_refresh
-                .store(now, Ordering::SeqCst);
+                .store(finished, Ordering::SeqCst);
+            self.key_refresh
+                .consecutive_unknown_serial_failures
+                .store(0, Ordering::SeqCst);
+            self.key_refresh
+                .last_unknown_serial_failure
+                .store(0, Ordering::SeqCst);
+        } else {
+            let next_failures = failures.saturating_add(1);
+            self.key_refresh
+                .consecutive_unknown_serial_failures
+                .store(next_failures, Ordering::SeqCst);
+            self.key_refresh
+                .last_unknown_serial_failure
+                .store(finished, Ordering::SeqCst);
         }
         // ⚠ 刷新失败必须归一到 `UnknownPlatformSerial`（R7）：这个错误来自**另一条请求**
         // （拉证书）。若让它以原类型逃进业务请求的失败分类，会同时踩两个坑：
@@ -531,6 +607,13 @@ impl WechatPay {
             // 只替换轮换表:调用方注入的静态公钥不属于这次拉取的结果
             guard.install_rotating(keys.clone());
             guard.mark_refreshed(crate::util::now_unix_secs());
+            // 任意一次刷新成功都清除失败退避状态（例如调用方显式触发 `refresh_platform_keys` 恢复后）。
+            self.key_refresh
+                .consecutive_unknown_serial_failures
+                .store(0, Ordering::SeqCst);
+            self.key_refresh
+                .last_unknown_serial_failure
+                .store(0, Ordering::SeqCst);
         }
         Ok(keys)
     }
@@ -613,13 +696,19 @@ impl WechatPay {
         body: &[u8],
         keys: &PlatformKeys,
     ) -> Result<(), PayError> {
-        let headers = crate::notify::response_signature_headers(headers).map_err(|missing| {
-            PayError::VerifyError(format!(
-                "平台证书应答缺少签名头 {}，无法自校验；若链路上有代理 / CDN，\
+        let headers =
+            crate::notify::response_signature_headers(headers).map_err(|err| match err {
+                crate::notify::SignatureHeaderError::Missing(missing) => {
+                    PayError::VerifyError(format!(
+                        "平台证书应答缺少签名头 {}，无法自校验；若链路上有代理 / CDN，\
                  请检查它们是否过滤了 Wechatpay-* 头",
-                missing.join(" / ")
-            ))
-        })?;
+                        missing.join(" / ")
+                    ))
+                }
+                crate::notify::SignatureHeaderError::Invalid(reason) => {
+                    PayError::VerifyError(format!("平台证书应答签名头非法（{reason}），无法自校验"))
+                }
+            })?;
         crate::notify::check_timestamp_skew(&headers.timestamp, crate::util::now_unix_secs())?;
         let body = std::str::from_utf8(body).map_err(|e| {
             PayError::VerifyError(format!(
@@ -780,6 +869,38 @@ awIDAQAB
         assert!(rotating_only.needs_refresh(now));
     }
 
+    #[test]
+    fn platform_cert_serial_validation_and_failure_backoff_curve() {
+        assert!(is_valid_platform_cert_serial(
+            "32507F67D05E9443E39ED3E7D5DBF21BB44E5D0C"
+        ));
+        assert!(is_valid_platform_cert_serial("abcdef0123456789"));
+        assert!(is_valid_platform_cert_serial(
+            &"A".repeat(MAX_PLATFORM_CERT_SERIAL_LEN)
+        ));
+        for bad in [
+            "",
+            "   ",
+            "bad!serial",
+            "TEST_PLATFORM_SERIAL",
+            "PUB_KEY_ID_1234",
+            &"A".repeat(MAX_PLATFORM_CERT_SERIAL_LEN + 1),
+        ] {
+            assert!(
+                !is_valid_platform_cert_serial(bad),
+                "{bad:?} 不应通过平台证书序列号格式校验"
+            );
+        }
+
+        assert_eq!(unknown_serial_failure_cooldown_secs(0), 0);
+        assert_eq!(unknown_serial_failure_cooldown_secs(1), 5);
+        assert_eq!(unknown_serial_failure_cooldown_secs(2), 10);
+        assert_eq!(unknown_serial_failure_cooldown_secs(3), 20);
+        assert_eq!(unknown_serial_failure_cooldown_secs(4), 40);
+        assert_eq!(unknown_serial_failure_cooldown_secs(5), 60);
+        assert_eq!(unknown_serial_failure_cooldown_secs(100), 60);
+    }
+
     /// 造一个「已注入静态公钥 + 轮换表已过刷新窗口 + 刷新必然失败」的客户端：
     /// 占位私钥在**签名阶段**就报 `SignError`（请求根本不会发出），而索引里还剩一份能验签的密钥。
     fn client_with_static_key_and_a_stale_rotating_table() -> WechatPay {
@@ -833,5 +954,117 @@ awIDAQAB
         client_with_static_key_and_a_stale_rotating_table()
             .ensure_keys()
             .expect("有静态密钥时，轮换表刷新失败不该让请求失败");
+    }
+
+    /// 验证失败退避窗口到期后会恢复尝试，并随连续失败递增计数（异步版）。
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn unknown_serial_failure_backoff_recovers_after_cooldown_expires() {
+        let client = client_with_static_key_and_a_stale_rotating_table();
+        let serial = "32507F67D05E9443E39ED3E7D5DBF21BB44E5D0C";
+
+        let _ = client
+            .refresh_platform_keys_for_unknown_serial(serial)
+            .await;
+        assert_eq!(
+            client
+                .key_refresh
+                .consecutive_unknown_serial_failures
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // 冷却窗口内：直接跳过，不得增加失败计数
+        let blocked = client
+            .refresh_platform_keys_for_unknown_serial(serial)
+            .await
+            .expect_err("冷却窗口内必须被拒");
+        assert!(
+            blocked.to_string().contains("退避冷却 5s"),
+            "实际: {blocked}"
+        );
+        assert_eq!(
+            client
+                .key_refresh
+                .consecutive_unknown_serial_failures
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // 回拨失败时间戳模拟 5s 冷却到期：允许再次尝试，再次失败后计数递增至 2（下档 10s）
+        client.key_refresh.last_unknown_serial_failure.store(
+            crate::util::now_unix_secs() - UNKNOWN_SERIAL_FAILURE_BASE_COOLDOWN_SECS - 1,
+            Ordering::SeqCst,
+        );
+        let _ = client
+            .refresh_platform_keys_for_unknown_serial(serial)
+            .await;
+        assert_eq!(
+            client
+                .key_refresh
+                .consecutive_unknown_serial_failures
+                .load(Ordering::SeqCst),
+            2
+        );
+        let blocked_second = client
+            .refresh_platform_keys_for_unknown_serial(serial)
+            .await
+            .expect_err("第二档冷却内必须被拒");
+        assert!(
+            blocked_second.to_string().contains("退避冷却 10s"),
+            "实际: {blocked_second}"
+        );
+    }
+
+    /// 同上（同步版）。
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn unknown_serial_failure_backoff_recovers_after_cooldown_expires() {
+        let client = client_with_static_key_and_a_stale_rotating_table();
+        let serial = "32507F67D05E9443E39ED3E7D5DBF21BB44E5D0C";
+
+        let _ = client.refresh_platform_keys_for_unknown_serial(serial);
+        assert_eq!(
+            client
+                .key_refresh
+                .consecutive_unknown_serial_failures
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        let blocked = client
+            .refresh_platform_keys_for_unknown_serial(serial)
+            .expect_err("冷却窗口内必须被拒");
+        assert!(
+            blocked.to_string().contains("退避冷却 5s"),
+            "实际: {blocked}"
+        );
+        assert_eq!(
+            client
+                .key_refresh
+                .consecutive_unknown_serial_failures
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        client.key_refresh.last_unknown_serial_failure.store(
+            crate::util::now_unix_secs() - UNKNOWN_SERIAL_FAILURE_BASE_COOLDOWN_SECS - 1,
+            Ordering::SeqCst,
+        );
+        let _ = client.refresh_platform_keys_for_unknown_serial(serial);
+        assert_eq!(
+            client
+                .key_refresh
+                .consecutive_unknown_serial_failures
+                .load(Ordering::SeqCst),
+            2
+        );
+        let blocked_second = client
+            .refresh_platform_keys_for_unknown_serial(serial)
+            .expect_err("第二档冷却内必须被拒");
+        assert!(
+            blocked_second.to_string().contains("退避冷却 10s"),
+            "实际: {blocked_second}"
+        );
     }
 }

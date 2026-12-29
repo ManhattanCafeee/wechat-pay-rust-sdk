@@ -95,27 +95,52 @@ const SIGNATURE_HEADERS: [(&str, &str); 4] = [
     ("wechatpay-signature", "Wechatpay-Signature"),
 ];
 
+/// 应答签名头提取失败的原因。
+///
+/// 区分「缺头」与「存在但非法（重复头 / 空白值 / 非 UTF-8）」：
+/// * 5xx **完全缺头**允许放行并标记 `[未验签]`（CDN / 网关可能剥离头，放行才能保留重试）；
+/// * 带重复、空白或非 UTF-8 签名头的应答无论状态码一律按 [`PayError::VerifyError`] 拒绝。
+pub(crate) enum SignatureHeaderError {
+    /// 缺少一个或多个签名头。
+    Missing(Vec<&'static str>),
+    /// 签名头存在但非法：重复出现、空串 / 纯空白，或非 UTF-8。
+    Invalid(String),
+}
+
 /// 从**应答**的请求头里取出四个签名头。
 ///
-/// 返回 `Err(缺失的头名)` —— 缺头由调用方按状态码处置（2xx 拒绝、5xx 放行并标记）。
-/// 非 UTF-8 的头值**视为缺失**：宁可拒绝，也不要拿替换字符去验签。
+/// 逐头调用 `HeaderMap::get_all`：若同名签名头出现多次、值为空串 / 纯空白或非 UTF-8，
+/// 返回 [`SignatureHeaderError::Invalid`]；缺头则返回 [`SignatureHeaderError::Missing`]，
+/// 由调用方按状态码处置（2xx / 4xx 拒绝、5xx 放行并标记）。
 pub(crate) fn response_signature_headers(
     headers: &reqwest::header::HeaderMap,
-) -> Result<NotifyHeaders, Vec<&'static str>> {
+) -> Result<NotifyHeaders, SignatureHeaderError> {
     let mut missing = Vec::new();
     let mut values: [String; 4] = Default::default();
     for (slot, (lowercase, display)) in values.iter_mut().zip(SIGNATURE_HEADERS) {
-        match headers
-            .get(lowercase)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-        {
-            Some(value) => *slot = value,
+        let mut iter = headers.get_all(lowercase).iter();
+        match iter.next() {
             None => missing.push(display),
+            Some(first) => {
+                if iter.next().is_some() {
+                    return Err(SignatureHeaderError::Invalid(format!(
+                        "应答包含重复签名头 {display}"
+                    )));
+                }
+                let text = first.to_str().map_err(|_| {
+                    SignatureHeaderError::Invalid(format!("应答签名头 {display} 不是合法 UTF-8"))
+                })?;
+                if text.trim().is_empty() {
+                    return Err(SignatureHeaderError::Invalid(format!(
+                        "应答签名头 {display} 不能为空"
+                    )));
+                }
+                *slot = text.to_owned();
+            }
         }
     }
     if !missing.is_empty() {
-        return Err(missing);
+        return Err(SignatureHeaderError::Missing(missing));
     }
     let [serial, timestamp, nonce, signature] = values;
     Ok(NotifyHeaders::new(serial, timestamp, nonce, signature))
@@ -156,8 +181,10 @@ impl NotifyHeaders {
     /// 从 `(name, value)` 对中提取四个头。
     ///
     /// header 名比较时忽略大小写，并把 `_` 视作 `-`，因此 axum / actix 的
-    /// header 迭代器都能直接传进来。四个头缺任意一个都会返回
-    /// [`PayError::VerifyError`]。
+    /// header 迭代器都能直接传进来。以下情形均返回 [`PayError::VerifyError`]：
+    /// * 四个签名头缺任意一个；
+    /// * 任意签名头的值为空串或纯空白；
+    /// * 同一个签名头出现多次（拒绝重复头，避免与上游代理 first-wins / last-wins 产生解析歧义）。
     pub fn from_pairs<'a, I>(pairs: I) -> Result<Self, PayError>
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -169,13 +196,24 @@ impl NotifyHeaders {
 
         for (name, value) in pairs {
             let normalized = name.to_ascii_lowercase().replace('_', "-");
-            match normalized.as_str() {
-                "wechatpay-serial" => serial = Some(value.to_string()),
-                "wechatpay-timestamp" => timestamp = Some(value.to_string()),
-                "wechatpay-nonce" => nonce = Some(value.to_string()),
-                "wechatpay-signature" => signature = Some(value.to_string()),
-                _ => {}
+            let (slot, display) = match normalized.as_str() {
+                "wechatpay-serial" => (&mut serial, "Wechatpay-Serial"),
+                "wechatpay-timestamp" => (&mut timestamp, "Wechatpay-Timestamp"),
+                "wechatpay-nonce" => (&mut nonce, "Wechatpay-Nonce"),
+                "wechatpay-signature" => (&mut signature, "Wechatpay-Signature"),
+                _ => continue,
+            };
+            if slot.is_some() {
+                return Err(PayError::VerifyError(format!(
+                    "回调包含重复签名头 {display}"
+                )));
             }
+            if value.trim().is_empty() {
+                return Err(PayError::VerifyError(format!(
+                    "回调请求头 {display} 不能为空"
+                )));
+            }
+            *slot = Some(value.to_string());
         }
 
         let missing = |name: &str| PayError::VerifyError(format!("回调缺少请求头 {name}"));
@@ -209,6 +247,24 @@ impl PlatformKeys {
         now_unix_secs: i64,
     ) -> Result<(), PayError> {
         check_timestamp_skew(&headers.timestamp, now_unix_secs)?;
+
+        // 兜底：若调用方绕过 `NotifyHeaders::from_pairs` 直接 `NotifyHeaders::new` 构造，
+        // 仍然必须拦截空串 / 纯空白头，避免空 `serial` 穿透到 `UnknownPlatformSerial` 刷新分支。
+        if headers.serial.trim().is_empty() {
+            return Err(PayError::VerifyError(
+                "回调请求头 Wechatpay-Serial 不能为空".to_string(),
+            ));
+        }
+        if headers.nonce.trim().is_empty() {
+            return Err(PayError::VerifyError(
+                "回调请求头 Wechatpay-Nonce 不能为空".to_string(),
+            ));
+        }
+        if headers.signature.trim().is_empty() {
+            return Err(PayError::VerifyError(
+                "回调请求头 Wechatpay-Signature 不能为空".to_string(),
+            ));
+        }
 
         self.verify(
             &headers.serial,

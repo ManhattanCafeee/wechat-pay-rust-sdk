@@ -38,6 +38,28 @@ pub enum PayError {
     /// 回调/应答的时间戳超出允许窗口，判定为重放，已拒绝处理。
     #[error("stale notify rejected: {0}")]
     StaleNotify(String),
+    /// 应答体大小超出允许上限（防止异常大报文 / 恶意网关耗尽内存）。
+    ///
+    /// 常规 API 应答默认上限为 [`DEFAULT_MAX_RESPONSE_BYTES`](crate::pay::DEFAULT_MAX_RESPONSE_BYTES)
+    /// （2 MiB），账单下载默认上限为 [`DEFAULT_MAX_BILL_BYTES`](crate::pay::DEFAULT_MAX_BILL_BYTES)
+    /// （32 MiB），均可按需调整。归类为 [`ErrorKind::Local`]；由于错误发生在收到响应之后，
+    /// **绝不重试**，且 [`PayError::may_have_taken_effect`] 返回 `true`。
+    #[error("response body too large: limit is {limit} bytes{}", .actual.map(|n| format!(" (actual: {n} bytes)")).unwrap_or_default())]
+    ResponseTooLarge {
+        /// 当前允许的最大响应体字节数。
+        limit: usize,
+        /// 响应头 `Content-Length` 声明的字节数；分块流式超限时为 `None`。
+        actual: Option<usize>,
+    },
+    /// 读取已开始返回的响应体时发生传输 / I/O 失败（例如对端中途断连）。
+    ///
+    /// 同步模式走 `std::io::Read` 无法还原为带 `is_decode()` / `is_body()` 标记的
+    /// `reqwest::Error` 时，以及异步模式 `response.chunk().await` 返回不带上述标记的
+    /// 错误时，都会统一归一到此变体，从而在两种模式下无条件保证 `Delivery::Processed`。
+    /// 归类为 [`ErrorKind::Network`]、**绝不重试（含只读接口）**，且
+    /// [`PayError::may_have_taken_effect`] 返回 `true`。
+    #[error("response body read error: {0}")]
+    BodyReadError(String),
     /// 微信侧返回的业务错误：HTTP 非 2xx，或 2xx 但 body 是错误信封
     /// （重试用尽后降级的 202 也走这里）。
     ///
@@ -70,16 +92,16 @@ pub enum PayError {
 ///
 /// | 归类 | 含义 | 建议处置 |
 /// | --- | --- | --- |
-/// | [`Network`](ErrorKind::Network) | 传输 / 连接层失败 | 交给 [`crate::retry`] 判断。确定没送到的可安全重试；⚠ 结果未知的（读写超时）**写接口不重试**，应先查单确认（见 [`PayError::may_have_taken_effect`]） |
+/// | [`Network`](ErrorKind::Network) | 传输 / 连接层失败（含 [`PayError::BodyReadError`]） | 交给 [`crate::retry`] 判断。确定没送到的可安全重试；⚠ 结果未知的（读写超时）**写接口不重试**，已开始读响应体后中断（[`PayError::BodyReadError`]）**所有接口均不重试**，应先查单确认（见 [`PayError::may_have_taken_effect`]） |
 /// | [`Api`](ErrorKind::Api) | 微信侧业务拒绝（HTTP 非 2xx，或 2xx 的错误信封） | 交给 [`crate::retry`] 判定：429 / 500 / 502 / 503 与 `SYSTEM_ERROR` 会自动重试；其余按 `response.code` 分支，不要重试。`ORDER_NOT_EXIST` 这类是**正常业务结果**，不是故障 |
-/// | [`Local`](ErrorKind::Local) | 本地错误：签名、解密、Base64、JSON 解析、验签失败、回调超窗 | 不要重试，通常意味着配置或数据有问题，应当告警 |
+/// | [`Local`](ErrorKind::Local) | 本地错误：签名、解密、Base64、JSON 解析、验签失败、回调超窗、响应体超限（[`PayError::ResponseTooLarge`]） | 不要重试，通常意味着配置、数据或异常大报文问题，应当告警 |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
-    /// 传输 / 连接层失败（`reqwest::Error`，含超时）。
+    /// 传输 / 连接层失败（`reqwest::Error` 与 [`PayError::BodyReadError`]，含超时与读体中断）。
     Network,
     /// 微信侧的业务拒绝：HTTP 非 2xx，或 2xx 但 body 是错误信封。
     Api,
-    /// 本地错误：签名、解密、Base64、JSON 解析、验签失败、回调超窗等。
+    /// 本地错误：签名、解密、Base64、JSON 解析、验签失败、回调超窗、响应体超限等。
     Local,
 }
 
@@ -89,7 +111,7 @@ impl PayError {
     /// 这里是**穷尽匹配**：`PayError` 新增变体时编译器会强制你在这里做出归类决定。
     pub fn kind(&self) -> ErrorKind {
         match self {
-            PayError::RequestError(_) => ErrorKind::Network,
+            PayError::RequestError(_) | PayError::BodyReadError(_) => ErrorKind::Network,
             PayError::ApiError { .. } => ErrorKind::Api,
             PayError::SignError(_)
             | PayError::JsonError(_)
@@ -98,7 +120,8 @@ impl PayError {
             | PayError::VerifyError(_)
             | PayError::WeixinNotFound
             | PayError::UnknownPlatformSerial(_)
-            | PayError::StaleNotify(_) => ErrorKind::Local,
+            | PayError::StaleNotify(_)
+            | PayError::ResponseTooLarge { .. } => ErrorKind::Local,
         }
     }
 

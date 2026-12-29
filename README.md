@@ -34,7 +34,7 @@
   - [平台证书轮换](#平台证书轮换)
   - [交易账单（对账）](#交易账单对账)
   - [错误处理](#错误处理)
-  - [超时与连接复用](#超时与连接复用)
+  - [超时、大小上限与连接复用](#超时大小上限与连接复用)
   - [自动重试](#自动重试)
   - [主备域名（跨城冗灾）](#主备域名跨城冗灾)
 
@@ -43,13 +43,13 @@
 
 ```toml
 # 同步（默认）：blocking 客户端
-wechatpay-v3 = "0.4.0"
+wechatpay-v3 = "0.5.0"
 
 # 异步：与同步版同名的方法返回 Future；下游需自带带 timer 的 tokio runtime
-wechatpay-v3 = { version = "0.4.0", features = ["async"] }
+wechatpay-v3 = { version = "0.5.0", features = ["async"] }
 
 # 调试日志：会打印请求体与 Authorization 头（含 openid、金额），生产环境不要开
-wechatpay-v3 = { version = "0.4.0", features = ["debug-print"] }
+wechatpay-v3 = { version = "0.5.0", features = ["debug-print"] }
 
 # 边改 SDK 边调业务代码：path = "../wechat-pay-rust-sdk"（features 同上）
 ```
@@ -563,6 +563,7 @@ let config = WechatPayConfig {
    ```
 
    配置后客户端进入**静态密钥模式**：不自动拉取、不自动替换，公钥更新时再设一次。
+   **纯微信支付公钥新商户（没有平台证书）请优先使用 `with_platform_public_key`**，不要留在双表自动刷新模式。
 
    ⚠ **公钥 / 平台证书的灰度切换期请改用 `add_static_platform_key`**：官方切换期间同一商户的
    报文可能由**公钥**或**平台证书**随机签名，两种都得认。这个入口注入公钥但**不**切模式，
@@ -614,8 +615,8 @@ let config = WechatPayConfig {
   `wechat_pay.refresh_platform_keys_for_unknown_serial(&serial)` 刷新后重验 ——
   ⚠ **不要**在回调里用不带限流的 `refresh_platform_keys()`：回调的 serial 是未鉴权输入，
   伪造一个就能触发刷新，那等于把证书接口（官方要求 12 小时一次）变成放大器。
-  （`example/` 的回调实现就是这么写的。限流窗口只在刷新**成功**后计 —— 瞬时失败会尽快再试，
-  不会把随后一分钟的验签全拖死。）
+  （`example/` 的回调实现就是这么写的。成功刷新后冷却 60s；持续失败时进入 `5s → 10s → 20s → 40s → 60s`
+  指数退避冷却并在任意一次成功后清零；非 `PUB_KEY_ID_` 的非法非十六进制 `serial` 会零外发直接拒绝。）
 - 官方要求至少每 12 小时刷新一次；`PlatformKeys::needs_refresh(now)` 按
   `REFRESH_INTERVAL_SECS` 帮你判断。⚠ 用 `set_platform_keys` /
   `with_platform_public_key` 设置的索引属于**调用方负责**：SDK 不会自动拉取或替换它
@@ -650,8 +651,11 @@ assert_eq!(sha1_hex(&content), bill.hash_value);
 
 - **账单文件的应答不带签名头** ⇒ `download_bill` 跳过应答验签，也**不**声称内容已验签；
   完整性只能靠第 3 步的摘要比对。
-- **下载地址是绝对的** ⇒ 按官方给的地址原样请求（不套用 `base_url`），且只接受 `/v3/` 之下、
-  默认只接受 https。
+- **下载地址是绝对的** ⇒ 按官方给的地址请求（不套用 `base_url`），强制校验 `/v3/` 路径前缀
+  （禁止 `.` / `..`、userinfo `@`、`#` fragment）与 **Host 白名单**（官方默认模式只允许
+  `https://api.mch.weixin.qq.com` / `https://api2.mch.weixin.qq.com`；自定义网关模式只允许同源）。
+- **独立超时与大小上限** ⇒ 账单下载默认使用 60s 独立超时（`HttpTimeouts::bill_download`）与
+  32 MiB 响应体上限（`WechatPay::with_max_bill_bytes`），超限立即返回 `PayError::ResponseTooLarge` 且不重试。
 
 错误处理：`NO_STATEMENT_EXIST`（该日没有账单）与 `STATEMENT_CREATING`（仍在生成）会以
 `ApiError.response.code` 返回，调用方据此区分「没账单」与「稍后再取」。
@@ -698,19 +702,23 @@ match wechat_pay.jsapi_pay(params).await {
 必须按「结果未知」处置（查单 / 告警），**不要**当成「订单不存在」。
 无签名头的 5xx 仍是 `ApiError`，但消息里带 `[未验签]` 标记。详见「应答验签」一节。
 
-## 超时与连接复用
+## 超时、大小上限与连接复用
 
-HTTP 客户端由 `WechatPay` 持有并跨请求复用（连接池共享）。
-默认超时 connect 5s / request 10s / pool idle 90s，要改：
+HTTP 客户端由 `WechatPay` 持有并跨请求复用（连接池共享），默认**禁止 3xx 重定向**并在 HTTPS 网关下启用 **`https_only(true)`**（可失败构造请用 `WechatPay::try_from_config`）。
+默认超时 connect 5s / request 10s / pool idle 90s / bill_download 60s；默认响应体上限为常规 API 2 MiB、账单下载 32 MiB，要改：
 
 ```rust
 use std::time::Duration;
 use wechatpay_v3::pay::HttpTimeouts;
 
-let wechat_pay = wechat_pay.with_timeouts(HttpTimeouts {
-    request: Duration::from_secs(30),
-    ..HttpTimeouts::default()
-});
+let wechat_pay = wechat_pay
+    .with_timeouts(HttpTimeouts {
+        request: Duration::from_secs(30),
+        bill_download: Duration::from_secs(120),
+        ..HttpTimeouts::default()
+    })
+    .with_max_response_bytes(4 * 1024 * 1024)
+    .with_max_bill_bytes(64 * 1024 * 1024);
 ```
 
 ⚠ **超时不代表操作没有发生**：请求很可能已被微信受理，只是响应没回来。

@@ -76,12 +76,13 @@ const TEST_NOTIFY_URL: &str = "https://example.com/notify";
 
 /// 应答签名用的平台证书序列号（与商户证书序列号 [`TEST_SERIAL_NO`] 无关）。
 ///
-/// mock 默认用它签名，`client_for` 也用它预置公钥 —— 两边一致，应答才能验签通过。
-const TEST_PLATFORM_SERIAL: &str = "TEST_PLATFORM_SERIAL";
+/// 微信平台证书序列号固定为十六进制串（通常 40 位），mock 默认用它签名，`client_for`
+/// 也用它预置公钥 —— 两边一致，应答才能验签通过。
+const TEST_PLATFORM_SERIAL: &str = "1111111111111111111111111111111111111111";
 
-/// 轮换期「新」证书的序列号。测试里新旧两张用的是**同一张**证书（公钥相同），
+/// 轮换期「新」证书的序列号（40 位十六进制）。测试里新旧两张用的是**同一张**证书（公钥相同），
 /// 只有 serial 不同 —— 这样不需要第二对密钥就能复现「本地索引里没有这个 serial」。
-const TEST_PLATFORM_SERIAL_NEW: &str = "TEST_PLATFORM_SERIAL_NEW";
+const TEST_PLATFORM_SERIAL_NEW: &str = "2222222222222222222222222222222222222222";
 
 /// 微信支付公钥模式的 serial（官方文档里的形状），它**不在**平台证书列表里。
 const TEST_PUBLIC_KEY_ID: &str = "PUB_KEY_ID_0000000000000024101100397200006";
@@ -432,6 +433,7 @@ fn handle_connection(
         let reason = match response.status {
             200 => "OK",
             204 => "No Content",
+            302 => "Found",
             400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
@@ -2709,7 +2711,7 @@ dual_test! {
         );
         assert_eq!(
             wechat_pay.platform_keys().serials(),
-            vec!["SERIAL_OLD", TEST_PLATFORM_SERIAL_NEW],
+            vec![TEST_PLATFORM_SERIAL_NEW, "SERIAL_OLD"],
             "刷新后新旧两张都要在索引里（整体替换，不是合并）"
         );
     }
@@ -2933,6 +2935,12 @@ dual_test! {
             .filter(|request| request.path == "/v3/pay/transactions/jsapi")
             .count();
         assert_eq!(business_requests, 1, "重验不得重发业务请求");
+        let cert_requests = mock
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v3/certificates")
+            .count();
+        assert_eq!(cert_requests, 2, "冷启动 1 次 + 未知合法 hex serial 刷新 1 次");
     }
 }
 
@@ -3149,39 +3157,31 @@ dual_test! {
 }
 
 dual_test! {
-    fn a_failed_refresh_does_not_burn_the_throttle_window() {
-        // 一次**失败**的刷新不该让随后一分钟内所有需要验签的应答都失败：限流窗口只在成功后
-        // 才计。这里两次请求各自发起一次刷新（而不是第二次被 60s 窗口挡掉）。
-        let bootstrap = certificates_response(&[("SERIAL_OLD", "nonce_rt_001")]);
+    fn failed_unknown_serial_refresh_enters_backoff_cooldown() {
+        // WX-2：刷新平台证书连续失败时（例如纯公钥新商户误开双表灰度模式，/v3/certificates
+        // 恒返回 404/500），必须进入独立失败退避冷却（5s 起步指数退避至 60s），
+        // 否则公网未鉴权回调伪造未知 hex serial 就能把证书接口变成外发请求放大器。
         let mock = Mock::start(vec![
-            MockResponse::json(200, &bootstrap)
-                .signed_with_serial("SERIAL_OLD")
-                .for_path("/v3/certificates"),
-            // 第一次：业务应答由未知 serial 签名，刷新**失败**
-            MockResponse::json(204, "").signed_with_serial(TEST_PLATFORM_SERIAL_NEW),
-            MockResponse::json(500, r#"{"code":"SYSTEM_ERROR","message":"系统异常"}"#)
-                .for_path("/v3/certificates"),
-            // 第二次：同一个未知 serial —— 刷新必须**立刻再试**，而不是被限流窗口挡住
-            MockResponse::json(204, "").signed_with_serial(TEST_PLATFORM_SERIAL_NEW),
-            MockResponse::json(200, &bootstrap)
-                .signed_with_serial("SERIAL_OLD")
+            MockResponse::json(404, r#"{"code":"RESOURCE_NOT_EXISTS","message":"无平台证书"}"#)
+                .without_signature_headers()
                 .for_path("/v3/certificates"),
         ]);
         let wechat_pay = WechatPay::from_config(test_config())
             .with_base_url(&mock.base_url)
             .with_retry(fast_retry(1));
+        wechat_pay
+            .add_static_platform_key(TEST_PUBLIC_KEY_ID, public_key_pem())
+            .expect("注入公钥");
 
-        let first = call!(wechat_pay.close_order("THROTTLE_A")).expect_err("刷新失败必须报错");
-        assert!(
-            matches!(first, PayError::UnknownPlatformSerial(_)),
-            "实际 {first:?}"
-        );
-        // 第二次刷新成功了，但列表里仍然没有那个 serial → 仍然是「未知」
-        let second = call!(wechat_pay.close_order("THROTTLE_B")).expect_err("索引里仍没有该 serial");
-        assert!(
-            matches!(second, PayError::UnknownPlatformSerial(_)),
-            "实际 {second:?}"
-        );
+        for i in 0..10u32 {
+            let forged = format!("{i:040X}");
+            let err = call!(wechat_pay.refresh_platform_keys_for_unknown_serial(&forged))
+                .expect_err("证书接口失败时必须返回 UnknownPlatformSerial");
+            assert!(
+                matches!(err, PayError::UnknownPlatformSerial(_)),
+                "第 {i} 次实际: {err:?}"
+            );
+        }
 
         let attempts = mock
             .requests()
@@ -3189,8 +3189,8 @@ dual_test! {
             .filter(|request| request.path == "/v3/certificates")
             .count();
         assert_eq!(
-            attempts, 3,
-            "冷启动 1 次 + 两次未知 serial 各自发起一次刷新（失败没有烧掉限流窗口）"
+            attempts, 1,
+            "10 次未知 serial 刷新在失败退避窗口内只能触发 1 次 /v3/certificates"
         );
     }
 }
@@ -3327,7 +3327,7 @@ dual_test! {
         );
         assert_eq!(
             wechat_pay.platform_keys().serials(),
-            vec![TEST_PUBLIC_KEY_ID, TEST_PLATFORM_SERIAL_NEW],
+            vec![TEST_PLATFORM_SERIAL_NEW, TEST_PUBLIC_KEY_ID],
             "两张表必须并存：注入的公钥 + 拉到的平台证书"
         );
     }
@@ -3529,5 +3529,435 @@ dual_test! {
             other => panic!("应为 ApiError,实际 {other:?}"),
         }
         assert_eq!(mock.requests().len(), 1, "4xx 不重试");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.5.0 安全性与健壮性加固（WX-1 ~ WX-4）
+// ---------------------------------------------------------------------------
+
+/// 启动一个以 `Transfer-Encoding: chunked` 发送指定字节数应答的 mock（不带 `Content-Length`），
+/// 用于验证流式读取在超限时立即中止，而不是依赖响应头里的 `Content-Length`。
+fn chunked_body_mock(total_bytes: usize) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let captured = Arc::clone(&captured_bg);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                if let Some(request) = read_request(&mut reader) {
+                    captured.lock().expect("lock captured").push(request);
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    if writer.write_all(header.as_bytes()).is_err() {
+                        return;
+                    }
+                    let chunk_size = 512usize;
+                    let mut remaining = total_bytes;
+                    let payload = vec![b'a'; chunk_size];
+                    while remaining > 0 {
+                        let n = remaining.min(chunk_size);
+                        let frame_head = format!("{n:x}\r\n");
+                        if writer.write_all(frame_head.as_bytes()).is_err()
+                            || writer.write_all(&payload[..n]).is_err()
+                            || writer.write_all(b"\r\n").is_err()
+                        {
+                            return;
+                        }
+                        remaining -= n;
+                    }
+                    let _ = writer.write_all(b"0\r\n\r\n");
+                    let _ = writer.flush();
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
+dual_test! {
+    fn oversized_api_response_with_content_length_is_rejected_without_retry() {
+        // WX-1：带 Content-Length 的超限响应应被立即拒绝，绝不重试，且按「可能已生效」归类。
+        let body = "x".repeat(2048);
+        let mock = Mock::start(vec![MockResponse::json(200, &body)]);
+        let wechat_pay = client_for(&mock.base_url)
+            .with_max_response_bytes(1024)
+            .with_retry(fast_retry(3));
+
+        let err = call!(wechat_pay.query_order("BIG_CL")).expect_err("超限应答必须报错");
+
+        match err {
+            PayError::ResponseTooLarge { limit, actual } => {
+                assert_eq!(limit, 1024);
+                assert_eq!(actual, Some(2048));
+            }
+            other => panic!("应为 ResponseTooLarge，实际 {other:?}"),
+        }
+        assert_eq!(err.kind(), ErrorKind::Local);
+        assert!(err.may_have_taken_effect());
+        assert_eq!(mock.requests().len(), 1, "超限响应绝不能重试");
+    }
+}
+
+dual_test! {
+    fn oversized_chunked_api_response_is_rejected_while_streaming_without_retry() {
+        // WX-1：无 Content-Length（chunked）时也必须在流式读取中按实际字节数截断。
+        let (base_url, captured) = chunked_body_mock(4096);
+        let wechat_pay = client_for(&base_url)
+            .with_max_response_bytes(1024)
+            .with_retry(fast_retry(3));
+
+        let err = call!(wechat_pay.query_order("BIG_CHUNKED")).expect_err("超限流式应答必须报错");
+
+        match err {
+            PayError::ResponseTooLarge { limit, actual } => {
+                assert_eq!(limit, 1024);
+                assert_eq!(actual, None);
+            }
+            other => panic!("应为 ResponseTooLarge，实际 {other:?}"),
+        }
+        assert!(err.may_have_taken_effect());
+        assert_eq!(settled_captures(&captured), 1, "流式超限绝不能重试");
+    }
+}
+
+dual_test! {
+    fn download_bill_rejects_oversized_response_without_retry() {
+        // WX-1：download_bill 走独立的 max_bill_bytes 上限，超限时立即失败且不重试。
+        let big_csv = "a".repeat(2048);
+        let mock = Mock::start(vec![
+            MockResponse::json(200, &big_csv)
+                .without_signature_headers()
+                .for_path("/v3/billdownload/file"),
+        ]);
+        let wechat_pay = client_for(&mock.base_url)
+            .with_max_bill_bytes(512)
+            .with_retry(fast_retry(3));
+        let url = format!("{}/v3/billdownload/file?token=secret_bill_tok", mock.base_url);
+
+        let err = call!(wechat_pay.download_bill(&url)).expect_err("超限账单必须报错");
+
+        assert!(
+            matches!(err, PayError::ResponseTooLarge { limit: 512, .. }),
+            "实际 {err:?}"
+        );
+        assert_eq!(mock.requests().len(), 1, "超限账单不得重试");
+    }
+}
+
+dual_test! {
+    fn download_bill_uses_its_own_timeout_independent_of_request_timeout() {
+        // WX-1：常规 request 超时设短（150ms），账单专用 bill_download 超时设宽（2s），
+        // 延迟 350ms 的账单下载应当成功（不被常规 150ms 超时截断）。
+        let csv = "`交易时间\n`2026-09-28\n";
+        let mock = Mock::start(vec![
+            MockResponse::json(200, csv)
+                .without_signature_headers()
+                .with_delay(Duration::from_millis(350))
+                .for_path("/v3/billdownload/file"),
+        ]);
+        let wechat_pay = client_for(&mock.base_url)
+            .with_timeouts(HttpTimeouts {
+                request: Duration::from_millis(150),
+                bill_download: Duration::from_secs(2),
+                ..HttpTimeouts::default()
+            })
+            .with_retry(RetryPolicy::disabled());
+        let url = format!("{}/v3/billdownload/file?token=slow_ok", mock.base_url);
+
+        let bytes = call!(wechat_pay.download_bill(&url)).expect("账单下载应使用独立的 bill_download 超时");
+        assert_eq!(String::from_utf8(bytes).expect("utf8"), csv);
+
+        // 反向断言：bill_download 超时设短（150ms）时黑洞下载必须按它超时。
+        let (hang_url, _) = black_hole_mock();
+        let tight = client_for(&hang_url)
+            .with_timeouts(HttpTimeouts {
+                request: Duration::from_secs(5),
+                bill_download: Duration::from_millis(150),
+                ..HttpTimeouts::default()
+            })
+            .with_retry(RetryPolicy::disabled());
+        let hang_bill = format!("{hang_url}/v3/billdownload/file?token=hang_tok");
+        let err = call!(tight.download_bill(&hang_bill)).expect_err("超过 bill_download 必须超时");
+        assert!(
+            matches!(&err, PayError::RequestError(e) if e.is_timeout()),
+            "应为超时错误，实际 {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("hang_tok"),
+            "超时错误不得泄漏 token: {err}"
+        );
+    }
+}
+
+dual_test! {
+    fn get_weixin_rejects_oversized_page() {
+        // WX-1 顺带加固：get_weixin 同样受 max_response_bytes 约束。
+        let page = format!("<a href=\"weixin://wxpay/ok\">{}</a>", "x".repeat(2048));
+        let mock = Mock::start(vec![MockResponse::json(200, &page).without_signature_headers()]);
+        let wechat_pay = client_for(&mock.base_url).with_max_response_bytes(512);
+        let page_url = format!("{}/h5", mock.base_url);
+
+        let err = call!(wechat_pay.get_weixin(page_url.as_str(), "https://example.com"))
+            .expect_err("超限 H5 页面必须报错");
+        assert!(
+            matches!(err, PayError::ResponseTooLarge { limit: 512, .. }),
+            "实际 {err:?}"
+        );
+    }
+}
+
+dual_test! {
+    fn malformed_unknown_serial_never_triggers_a_certificate_fetch() {
+        // WX-2：空串、纯空白、含非十六进制字符或超长（>64）的伪造 serial 必须在发请求前被拒。
+        let mock = Mock::start(vec![]);
+        let wechat_pay = WechatPay::from_config(test_config()).with_base_url(&mock.base_url);
+        let too_long = "A".repeat(65);
+
+        for bad in ["", "   ", "bad!serial", "TEST_PLATFORM_SERIAL", too_long.as_str()] {
+            let err = call!(wechat_pay.refresh_platform_keys_for_unknown_serial(bad))
+                .expect_err("非法 serial 格式必须被拒");
+            assert!(
+                matches!(err, PayError::UnknownPlatformSerial(_)),
+                "{bad:?}: 实际 {err:?}"
+            );
+        }
+        assert_eq!(mock.requests().len(), 0, "非法 serial 不得触发任何外发请求");
+    }
+}
+
+dual_test! {
+    fn redirects_are_never_followed_for_api_or_bill_download() {
+        // WX-3：禁用 HTTP 重定向，302 Location 指向第三方地址时绝不转发带签名/token 的请求。
+        let sink = Mock::start(vec![]);
+        let redirect_target = format!("{}/stolen", sink.base_url);
+        let mock = Mock::start(vec![
+            MockResponse::json(302, r#"{"code":"REDIRECT","message":"moved"}"#)
+                .with_header("Location", &redirect_target),
+            MockResponse::json(302, r#"{"code":"REDIRECT","message":"moved"}"#)
+                .without_signature_headers()
+                .with_header("Location", &redirect_target)
+                .for_path("/v3/billdownload/file"),
+        ]);
+        let wechat_pay = client_for(&mock.base_url).with_retry(RetryPolicy::disabled());
+
+        let api_err = call!(wechat_pay.query_order("REDIR_ORDER")).expect_err("302 不得成功");
+        assert!(
+            matches!(api_err, PayError::ApiError { status: 302, .. }),
+            "实际 {api_err:?}"
+        );
+
+        let bill_url = format!("{}/v3/billdownload/file?token=secret_redir", mock.base_url);
+        let bill_err = call!(wechat_pay.download_bill(&bill_url)).expect_err("账单 302 不得成功");
+        assert!(
+            matches!(bill_err, PayError::ApiError { status: 302, .. }),
+            "实际 {bill_err:?}"
+        );
+
+        assert_eq!(
+            sink.requests().len(),
+            0,
+            "禁止重定向：目标地址绝不能收到被转发的请求"
+        );
+    }
+}
+
+dual_test! {
+    fn default_client_enforces_https_only_and_with_timeouts_preserves_gateway_scheme() {
+        // WX-3：try_from_config 默认构造启用 https_only(true)，对明文 http:// 零外发；
+        // 切到 http:// mock 后再调用 with_timeouts 必须保留明文放行状态。
+        let mock = Mock::start(vec![MockResponse::json(204, "")]);
+        let default_client = WechatPay::try_from_config(test_config()).expect("默认构造应成功");
+        let plain_url = format!("{}/h5", mock.base_url);
+        let err = call!(default_client.get_weixin(plain_url.as_str(), "https://example.com"))
+            .expect_err("默认 https_only 客户端不得访问明文 http://");
+        assert!(
+            matches!(err, PayError::RequestError(_)),
+            "应为 reqwest https_only 错误，实际 {err:?}"
+        );
+        assert_eq!(mock.requests().len(), 0, "https_only 拦截时不得发出明文请求");
+
+        // 切到 http:// mock 后再调 with_timeouts，不得把 https_only 翻回 true
+        let mock_client = client_for(&mock.base_url).with_timeouts(HttpTimeouts {
+            request: Duration::from_secs(3),
+            ..HttpTimeouts::default()
+        });
+        call!(mock_client.close_order("KEEP_HTTP_SCHEME"))
+            .expect("with_timeouts 后仍应能访问已配置的 http:// mock");
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+dual_test! {
+    fn download_bill_enforces_host_allowlist_and_redacts_token_in_errors() {
+        // WX-3：官方模式下拒绝非微信官方域名与 @ userinfo 绕过，且错误消息不得泄漏 token=。
+        let official_client = WechatPay::from_config(test_config());
+        for bad in [
+            "https://evil.example.com/v3/billdownload/file?token=secret_token_999",
+            "https://api.mch.weixin.qq.com@evil.example.com/v3/billdownload/file?token=secret_token_999",
+            "https://api.mch.weixin.qq.com/v3/../admin?token=secret_token_999",
+            "http://api.mch.weixin.qq.com/v3/billdownload/file?token=secret_token_999",
+        ] {
+            let err = call!(official_client.download_bill(bad)).expect_err("越权地址必须被拒");
+            assert!(matches!(err, PayError::VerifyError(_)), "{bad}: {err:?}");
+            assert!(
+                !err.to_string().contains("secret_token_999"),
+                "错误消息不得回显 token: {err}"
+            );
+        }
+
+        // 自定义 mock 模式下，只允许与 mock.base_url 同源，不允许跳到其他端口/内网地址
+        let mock = Mock::start(vec![]);
+        let other = Mock::start(vec![]);
+        let mock_client = client_for(&mock.base_url);
+        let cross_port = format!("{}/v3/billdownload/file?token=secret_token_999", other.base_url);
+        let err = call!(mock_client.download_bill(&cross_port)).expect_err("跨端口地址必须被拒");
+        assert!(matches!(err, PayError::VerifyError(_)), "实际 {err:?}");
+        assert_eq!(other.requests().len(), 0, "未通过白名单不得发出请求");
+    }
+}
+
+dual_test! {
+    fn notify_headers_from_pairs_rejects_blank_values_and_duplicate_headers() {
+        // WX-4：任一签名头为空串或纯空白必须被拒。
+        let base = [
+            ("Wechatpay-Serial", TEST_PLATFORM_SERIAL),
+            ("Wechatpay-Timestamp", "1700000000"),
+            ("Wechatpay-Nonce", "nonce_1"),
+            ("Wechatpay-Signature", "sig_1"),
+        ];
+        for idx in 0..base.len() {
+            for blank in ["", "   ", "\t"] {
+                let mut pairs = base;
+                pairs[idx].1 = blank;
+                let err = NotifyHeaders::from_pairs(pairs).expect_err("空白签名头必须被拒");
+                assert!(matches!(err, PayError::VerifyError(_)), "idx={idx} {err:?}");
+            }
+        }
+
+        // WX-4：重复签名头（无论值相同、不同或大小写/下划线变体）一律拒绝。
+        for duplicate in [
+            vec![
+                ("Wechatpay-Serial", TEST_PLATFORM_SERIAL),
+                ("wechatpay_serial", TEST_PLATFORM_SERIAL_NEW),
+                ("Wechatpay-Timestamp", "1700000000"),
+                ("Wechatpay-Nonce", "nonce_1"),
+                ("Wechatpay-Signature", "sig_1"),
+            ],
+            vec![
+                ("Wechatpay-Serial", TEST_PLATFORM_SERIAL),
+                ("Wechatpay-Timestamp", "1700000000"),
+                ("Wechatpay-Nonce", "nonce_1"),
+                ("WECHATPAY-NONCE", "nonce_1"),
+                ("Wechatpay-Signature", "sig_1"),
+            ],
+        ] {
+            let err = NotifyHeaders::from_pairs(duplicate).expect_err("重复签名头必须被拒");
+            assert!(matches!(err, PayError::VerifyError(_)), "实际 {err:?}");
+        }
+    }
+}
+
+dual_test! {
+    fn verify_notify_rejects_blank_headers_constructed_directly() {
+        // WX-4 兜底：绕过 from_pairs 直接 NotifyHeaders::new 传空值时仍应报 VerifyError，
+        // 不得把空 serial 放行成 UnknownPlatformSerial。
+        let mut keys = PlatformKeys::new();
+        keys.insert(TEST_PLATFORM_SERIAL, public_key_pem());
+        let now = 1_780_000_000i64;
+        let ts = now.to_string();
+
+        for headers in [
+            NotifyHeaders::new("", &ts, "n1", "sig"),
+            NotifyHeaders::new("   ", &ts, "n1", "sig"),
+            NotifyHeaders::new(TEST_PLATFORM_SERIAL, &ts, "  ", "sig"),
+            NotifyHeaders::new(TEST_PLATFORM_SERIAL, &ts, "n1", ""),
+        ] {
+            let err = keys
+                .verify_notify_at(&headers, "{}", now)
+                .expect_err("空白头必须被拒");
+            assert!(
+                matches!(err, PayError::VerifyError(_)),
+                "空白头必须报 VerifyError 而不是 UnknownPlatformSerial，实际 {err:?}"
+            );
+        }
+    }
+}
+
+dual_test! {
+    fn response_with_blank_or_duplicate_signature_headers_is_rejected() {
+        // WX-4：出站应答含重复或空白 Wechatpay-* 头（哪怕是 5xx）一律报 VerifyError，
+        // 不因 HeaderMap::get 只取第一个而静默放行。
+        let ts = util::now_unix_secs().to_string();
+        let mock = Mock::start(vec![
+            // ① 2xx 带两个 Wechatpay-Serial（Mock 默认写一份，extra_headers 再追加一份）
+            MockResponse::json(200, r#"{"prepay_id":"wx_dup"}"#)
+                .with_header("Wechatpay-Serial", TEST_PLATFORM_SERIAL_NEW),
+            // ② 2xx 带空白 Wechatpay-Nonce（关掉默认签名头，手动写 4 个头）
+            MockResponse::json(200, r#"{"prepay_id":"wx_blank"}"#)
+                .without_signature_headers()
+                .with_header("Wechatpay-Serial", TEST_PLATFORM_SERIAL)
+                .with_header("Wechatpay-Timestamp", &ts)
+                .with_header("Wechatpay-Nonce", "   ")
+                .with_header("Wechatpay-Signature", "AAAA"),
+            // ③ 5xx 带重复签名头：畸形头不应被当成「代理过滤了签名头」放行
+            MockResponse::json(500, r#"{"code":"SYSTEM_ERROR","message":"boom"}"#)
+                .with_header("Wechatpay-Signature", "AAAA"),
+        ]);
+        let wechat_pay = client_for(&mock.base_url).with_retry(RetryPolicy::disabled());
+
+        let err1 = call!(wechat_pay.jsapi_pay(JsapiParams::new("a", "O1", 1.into(), "o".into())))
+            .expect_err("重复签名头必须被拒");
+        assert!(
+            matches!(&err1, PayError::VerifyError(msg) if msg.contains("重复")),
+            "实际 {err1:?}"
+        );
+
+        let err2 = call!(wechat_pay.jsapi_pay(JsapiParams::new("a", "O2", 1.into(), "o".into())))
+            .expect_err("空白签名头必须被拒");
+        assert!(
+            matches!(&err2, PayError::VerifyError(msg) if msg.contains("不能为空")),
+            "实际 {err2:?}"
+        );
+
+        let err3 = call!(wechat_pay.jsapi_pay(JsapiParams::new("a", "O3", 1.into(), "o".into())))
+            .expect_err("5xx 带重复签名头必须被拒");
+        assert!(
+            matches!(&err3, PayError::VerifyError(msg) if msg.contains("重复")),
+            "实际 {err3:?}"
+        );
+    }
+}
+
+dual_test! {
+    fn download_bill_retries_and_resigns_on_transient_errors() {
+        // 账单下载遇到可重试错误（503）应按只读策略重试，且每次尝试重新签名（不同 nonce_str）。
+        let csv = "`交易时间,`商户订单号\n`2026-09-28 10:00:00,`O-RETRY\n";
+        let mock = Mock::start(vec![
+            MockResponse::json(503, r#"{"code":"SYSTEM_ERROR","message":"临时异常"}"#)
+                .without_signature_headers()
+                .for_path("/v3/billdownload/file"),
+            MockResponse::json(200, csv)
+                .without_signature_headers()
+                .for_path("/v3/billdownload/file"),
+        ]);
+        let wechat_pay = client_for(&mock.base_url).with_retry(fast_retry(3));
+        let url = format!("{}/v3/billdownload/file?token=retry_tok", mock.base_url);
+
+        let bytes = call!(wechat_pay.download_bill(&url)).expect("503 后重试应当成功");
+        assert_eq!(String::from_utf8(bytes).expect("utf8"), csv);
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "503 后应触发 1 次重试");
+        let first_nonce = nonce_of(&requests[0]);
+        let second_nonce = nonce_of(&requests[1]);
+        assert_ne!(
+            first_nonce, second_nonce,
+            "download_bill 重试时每次尝试必须重新生成 nonce 并重签"
+        );
     }
 }

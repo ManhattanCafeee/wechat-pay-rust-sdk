@@ -1,6 +1,6 @@
 [package]
 name = "wechatpay-v3"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 # 以独立名字发布：`wechat-pay-rust-sdk` 在 crates.io 归上游原作者所有（本仓库是它的 fork）。
 # crate 名由包名派生（`-` → `_`），即 `wechatpay_v3`。

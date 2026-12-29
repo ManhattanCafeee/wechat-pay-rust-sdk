@@ -9,7 +9,7 @@ use crate::{sign, util};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, USER_AGENT};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
@@ -25,10 +25,17 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// 默认连接池空闲连接保留时长：90 秒。
 pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// 默认账单下载整请求超时：60 秒（大账单容易超过 10 秒常规请求超时）。
+pub const DEFAULT_BILL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// 常规 API 应答体的默认最大字节数：2 MiB（防止异常大报文 / 恶意网关导致 OOM）。
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// 账单下载响应体的默认最大字节数：32 MiB（可用 [`WechatPay::with_max_bill_bytes`] 调整）。
+pub const DEFAULT_MAX_BILL_BYTES: usize = 32 * 1024 * 1024;
 
 /// HTTP 客户端超时配置。
 ///
-/// 用 [`WechatPay::with_timeouts`] 覆盖，配合 struct update 语法只改想改的那项。
+/// 用 [`WechatPay::with_timeouts`]（或 [`WechatPay::try_with_timeouts`]）覆盖，
+/// 配合 struct update 语法只改想改的那项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpTimeouts {
     /// TCP / TLS 建连超时。
@@ -37,6 +44,8 @@ pub struct HttpTimeouts {
     pub request: Duration,
     /// 连接池里空闲连接的保留时长，决定连接能复用多久。
     pub pool_idle: Duration,
+    /// 账单下载（[`WechatPay::download_bill`]）的独立整请求超时，默认 60 秒。
+    pub bill_download: Duration,
 }
 
 impl Default for HttpTimeouts {
@@ -45,27 +54,36 @@ impl Default for HttpTimeouts {
             connect: DEFAULT_CONNECT_TIMEOUT,
             request: DEFAULT_REQUEST_TIMEOUT,
             pool_idle: DEFAULT_POOL_IDLE_TIMEOUT,
+            bill_download: DEFAULT_BILL_DOWNLOAD_TIMEOUT,
         }
     }
 }
 
-/// 构建带超时的 HTTP 客户端。
+/// 构建带超时、禁止 3xx 重定向且按需开启 `https_only` 的 HTTP 客户端。
+///
+/// * 微信支付官方 API 从不使用 HTTP 3xx 重定向，显式关闭重定向可阻断 307/308 将带
+///   `Authorization` 签名头或 `?token=` 查询参数的请求转发到第三方或内网（SSRF / 凭据泄露）；
+/// * 官方默认网关及纯 `https://` 配置启用 `https_only(true)`，仅在联调/测试显式配置
+///   `http://` 网关时放行明文 HTTP。
 ///
 /// ⚠ 超时**不代表操作没有发生**：请求可能已在微信侧受理，只是响应没回来。
 /// 这类「结果未知」的失败（[`PayError::may_have_taken_effect`] 为 `true`）不会被
 /// 自动重试 —— 支付类接口应当先用 [`WechatPay::query_order`] 确认最终状态。
-///
-/// 需要说明的是：微信以 `out_trade_no` 作为订单的身份键，**同一单号 + 完全相同的参数**
-/// 重复下单不会产生第二笔订单（只有改参数或换接口才会报 `OUT_TRADE_NO_USED`）。
-/// 所以这里要求先查单，是遵循官方「结果未知时以查单为准」的口径，
-/// 而不是因为重放本身会重复下单 —— 详见 [`crate::retry`] 的模块文档。
-fn build_client(timeouts: HttpTimeouts) -> Client {
+fn build_client(timeouts: HttpTimeouts, https_only: bool) -> Result<Client, PayError> {
     Client::builder()
         .connect_timeout(timeouts.connect)
         .timeout(timeouts.request)
         .pool_idle_timeout(timeouts.pool_idle)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(https_only)
         .build()
-        .expect("构建 HTTP 客户端失败（TLS 后端初始化失败）")
+        .map_err(PayError::RequestError)
+}
+
+/// 判断网关地址是否为明文 `http://`（忽略大小写；按 UTF-8 边界安全切片，不会因多字节字符 panic）。
+fn is_plain_http_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
 }
 
 /// 构造 [`WechatPay`] 所需的全部凭据。
@@ -152,8 +170,15 @@ pub(crate) struct RefreshState {
     pub(crate) in_flight: AtomicBool,
     /// 上一次由未知 serial 触发的**成功**刷新（unix 秒；0 表示从未）。
     ///
-    /// 只在成功后写入（见 `refresh_platform_keys_for_unknown_serial`）：失败不该把限流窗口烧掉。
+    /// 成功后开启 60s 冷却（`UNKNOWN_SERIAL_REFRESH_MIN_INTERVAL_SECS`）。
     pub(crate) last_unknown_serial_refresh: AtomicI64,
+    /// 上一次由未知 serial 触发的**失败**刷新（unix 秒；0 表示无活跃失败退避）。
+    ///
+    /// 与 `consecutive_unknown_serial_failures` 配合实现短时指数退避（5s → 10s → … → 60s），
+    /// 既避免一次瞬时抖动锁死 1 分钟，又彻底封死持续失败时公网回调的无限放大路径。
+    pub(crate) last_unknown_serial_failure: AtomicI64,
+    /// 未知 serial 触发的连续刷新失败次数；任意一次刷新成功后清零。
+    pub(crate) consecutive_unknown_serial_failures: AtomicU32,
 }
 
 /// 刷新期间持有 `in_flight` 标记，`Drop` 时释放。
@@ -201,6 +226,10 @@ pub struct WechatPay {
     pub(crate) client: Client,
     /// 当前超时配置。改它需要连同重建 client，见 [`WechatPay::with_timeouts`]。
     pub(crate) timeouts: HttpTimeouts,
+    /// 常规 API 应答（以及 `get_weixin` 页面）允许的最大字节数，默认 [`DEFAULT_MAX_RESPONSE_BYTES`]。
+    pub(crate) max_response_bytes: usize,
+    /// 账单下载允许的最大字节数，默认 [`DEFAULT_MAX_BILL_BYTES`]。
+    pub(crate) max_bill_bytes: usize,
     /// 通用重试策略：只读查询与下单 / 关单。见 [`WechatPay::with_retry`]。
     pub(crate) retry: RetryPolicy,
     /// 退款专用重试策略，默认分钟级退避。见 [`WechatPay::with_refund_retry`]。
@@ -246,6 +275,8 @@ impl std::fmt::Debug for WechatPay {
             .field("base_url", &self.base_url)
             .field("backup_base_urls", &self.backup_base_urls)
             .field("timeouts", &self.timeouts)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_bill_bytes", &self.max_bill_bytes)
             .field("key_refresh_wait", &self.key_refresh_wait)
             .field("retry", &self.retry)
             .field("refund_retry", &self.refund_retry)
@@ -505,6 +536,8 @@ impl WechatPay {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
+        self.client = build_client(self.timeouts, self.requires_https_only())
+            .expect("构建 HTTP 客户端失败（TLS 后端初始化失败）");
         self
     }
 
@@ -543,7 +576,28 @@ impl WechatPay {
     {
         self.base_url = primary.into();
         self.backup_base_urls = backups.into_iter().map(Into::into).collect();
+        self.client = build_client(self.timeouts, self.requires_https_only())
+            .expect("构建 HTTP 客户端失败（TLS 后端初始化失败）");
         self
+    }
+
+    /// 当前网关配置是否要求 HTTP 客户端强制 `https_only(true)`。
+    ///
+    /// 主域名与所有备域名均不是明文 `http://` 时返回 `true`。
+    pub(crate) fn requires_https_only(&self) -> bool {
+        !is_plain_http_url(&self.base_url)
+            && !self
+                .backup_base_urls
+                .iter()
+                .any(|url| is_plain_http_url(url))
+    }
+
+    /// 已配置的全部网关地址（主域名在前，备域名依次在后），供账单下载做同源白名单校验。
+    pub(crate) fn configured_gateways(&self) -> Vec<&str> {
+        let mut gateways = Vec::with_capacity(1 + self.backup_base_urls.len());
+        gateways.push(self.base_url.as_str());
+        gateways.extend(self.backup_base_urls.iter().map(String::as_str));
+        gateways
     }
 
     /// 第 `attempt` 次尝试（从 1 开始）使用的网关地址：主域名 → 备域名轮换 → 回到主域名。
@@ -595,9 +649,20 @@ impl WechatPay {
         self.key_refresh_wait
     }
 
+    /// 覆盖 HTTP 超时配置（阈值见 [`HttpTimeouts`] 的默认值）；重建客户端失败时返回错误。
+    ///
+    /// 会重建 HTTP 客户端（并保留当前网关决定的 `https_only` 与禁止重定向策略），
+    /// 请在启动阶段调用，不要在每请求路径上调用。
+    pub fn try_with_timeouts(mut self, timeouts: HttpTimeouts) -> Result<Self, PayError> {
+        self.client = build_client(timeouts, self.requires_https_only())?;
+        self.timeouts = timeouts;
+        Ok(self)
+    }
+
     /// 覆盖 HTTP 超时配置（阈值见 [`HttpTimeouts`] 的默认值）。
     ///
     /// 会重建 HTTP 客户端，因此请在启动阶段调用，不要在每请求路径上调用。
+    /// 需要无 panic 错误处理时请使用 [`WechatPay::try_with_timeouts`]。
     ///
     /// 只改其中一项：
     ///
@@ -615,15 +680,42 @@ impl WechatPay {
     /// });
     /// ```
     #[must_use]
-    pub fn with_timeouts(mut self, timeouts: HttpTimeouts) -> Self {
-        self.client = build_client(timeouts);
-        self.timeouts = timeouts;
-        self
+    pub fn with_timeouts(self, timeouts: HttpTimeouts) -> Self {
+        self.try_with_timeouts(timeouts)
+            .expect("构建 HTTP 客户端失败（TLS 后端初始化失败）")
     }
 
     /// 当前的超时配置。
     pub fn timeouts(&self) -> HttpTimeouts {
         self.timeouts
+    }
+
+    /// 覆盖常规 API 应答（含 `get_weixin` 页面）的最大允许字节数（默认 [`DEFAULT_MAX_RESPONSE_BYTES`]，2 MiB）。
+    ///
+    /// 响应体超过上限时立即中止读取并返回 [`PayError::ResponseTooLarge`]（不重试）。
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    /// 当前常规 API 应答的最大允许字节数。
+    pub fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    /// 覆盖账单下载（[`WechatPay::download_bill`]）的最大允许字节数（默认 [`DEFAULT_MAX_BILL_BYTES`]，32 MiB）。
+    ///
+    /// 账单体超过上限时立即中止读取并返回 [`PayError::ResponseTooLarge`]（不重试）。
+    #[must_use]
+    pub fn with_max_bill_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bill_bytes = max_bytes;
+        self
+    }
+
+    /// 当前账单下载的最大允许字节数。
+    pub fn max_bill_bytes(&self) -> usize {
+        self.max_bill_bytes
     }
 
     /// 覆盖通用重试策略（只读查询与下单 / 关单）。
@@ -800,13 +892,42 @@ impl WechatPay {
         Ok(self.parsed_key.get_or_init(|| key))
     }
 
-    /// 用商户配置构造客户端。
+    /// 用商户配置构造客户端（可失败版本，HTTP 客户端构建失败时返回 [`PayError::RequestError`] 而非 panic）。
     ///
     /// `private_key` 需要 **PEM 内容本身**（不是文件路径），`v3_key` 必须是 32 字节。
-    /// 私钥直到第一次签名才解析，解析失败会作为 [`PayError::SignError`] 返回 ——
-    /// 也就是说构造不会 panic，坏配置在第一次请求时才暴露。
-    /// 网关默认 `https://api.mch.weixin.qq.com`，用 [`WechatPay::with_base_url`]
-    /// 覆盖主域名、[`WechatPay::with_base_urls`] 配置主 + 备域名。
+    /// 默认网关为 `https://api.mch.weixin.qq.com`（强制 `https_only(true)` 且禁用 3xx 重定向），
+    /// 用 [`WechatPay::with_base_url`] 覆盖主域名、[`WechatPay::with_base_urls`] 配置主 + 备域名。
+    pub fn try_from_config(config: WechatPayConfig) -> Result<Self, PayError> {
+        let timeouts = HttpTimeouts::default();
+        let client = build_client(timeouts, true)?;
+        Ok(Self {
+            appid: config.appid,
+            mch_id: config.mch_id,
+            private_key: config.private_key,
+            serial_no: config.serial_no,
+            v3_key: config.v3_key,
+            notify_url: config.notify_url,
+            base_url: "https://api.mch.weixin.qq.com".to_string(),
+            backup_base_urls: Vec::new(),
+            client,
+            timeouts,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_bill_bytes: DEFAULT_MAX_BILL_BYTES,
+            retry: RetryPolicy::default(),
+            refund_retry: RetryPolicy::for_refund(),
+            platform_keys: RwLock::new(PlatformKeys::new()),
+            static_keys: AtomicBool::new(false),
+            key_refresh: RefreshState::default(),
+            key_refresh_wait: DEFAULT_KEY_REFRESH_WAIT,
+            response_verify: config.response_verify,
+            parsed_key: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// 用商户配置构造客户端。
+    ///
+    /// 内部委托给 [`WechatPay::try_from_config`] 并在 TLS / HTTP 客户端初始化失败时 panic；
+    /// 需要可失败构造请直接调用 [`WechatPay::try_from_config`]。
     ///
     /// ```no_run
     /// # use wechatpay_v3::pay::{ResponseVerify, WechatPay, WechatPayConfig};
@@ -822,27 +943,7 @@ impl WechatPay {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn from_config(config: WechatPayConfig) -> Self {
-        let timeouts = HttpTimeouts::default();
-        Self {
-            appid: config.appid,
-            mch_id: config.mch_id,
-            private_key: config.private_key,
-            serial_no: config.serial_no,
-            v3_key: config.v3_key,
-            notify_url: config.notify_url,
-            base_url: "https://api.mch.weixin.qq.com".to_string(),
-            backup_base_urls: Vec::new(),
-            client: build_client(timeouts),
-            timeouts,
-            retry: RetryPolicy::default(),
-            refund_retry: RetryPolicy::for_refund(),
-            platform_keys: RwLock::new(PlatformKeys::new()),
-            static_keys: AtomicBool::new(false),
-            key_refresh: RefreshState::default(),
-            key_refresh_wait: DEFAULT_KEY_REFRESH_WAIT,
-            response_verify: config.response_verify,
-            parsed_key: std::sync::OnceLock::new(),
-        }
+        Self::try_from_config(config).expect("构建 HTTP 客户端失败（TLS 后端初始化失败）")
     }
 
     /// 初始化全局 `tracing` 订阅器，把 crate 的 `debug!` 输出打到标准输出。
@@ -1077,5 +1178,27 @@ mod tests {
             "https://primary",
             "轮换必须回到主域名"
         );
+    }
+
+    #[test]
+    fn plain_http_detection_handles_non_ascii_urls_without_panicking() {
+        assert!(super::is_plain_http_url("http://127.0.0.1:8080"));
+        assert!(super::is_plain_http_url("HTTP://127.0.0.1:8080"));
+        assert!(!super::is_plain_http_url("https://api.mch.weixin.qq.com"));
+        // 含多字节 UTF-8 字符（字节索引 7 落在字符内部）：必须安全返回 false 而非 panic
+        assert!(!super::is_plain_http_url("中文网关地址"));
+        assert!(!super::is_plain_http_url("http:中文"));
+
+        let client = WechatPay::from_config(WechatPayConfig {
+            appid: String::new(),
+            mch_id: String::new(),
+            private_key: String::new(),
+            serial_no: String::new(),
+            v3_key: String::new(),
+            notify_url: String::new(),
+            response_verify: ResponseVerify::Required,
+        })
+        .with_base_url("中文网关地址");
+        assert!(client.requires_https_only());
     }
 }
