@@ -1,3 +1,5 @@
+//! 客户端 [`WechatPay`]，以及签名 / 解密 / 验签相关的 trait。
+
 use crate::cert::{DEFAULT_KEY_REFRESH_WAIT, PlatformKeys};
 use crate::error::PayError;
 use crate::macros::debug;
@@ -454,7 +456,7 @@ pub trait WechatPayTrait {
     /// 支付结果通知地址。
     fn notify_url(&self) -> &str;
     /// **主**网关地址（备域名见
-    /// [`WechatPay::with_base_urls`](crate::pay::WechatPay::with_base_urls)），默认
+    /// [`WechatPay::with_base_urls`]），默认
     /// `https://api.mch.weixin.qq.com`。
     fn base_url(&self) -> &str;
     /// 用商户私钥做 RSA-SHA256（PKCS#1 v1.5）签名，返回 base64。

@@ -10,9 +10,9 @@
 //!
 //! # 宿主时钟是硬依赖：NTP 是部署基线
 //!
-//! 这里的时间戳新鲜度窗口（[`MAX_TIMESTAMP_SKEW_SECS`](crate::notify::MAX_TIMESTAMP_SKEW_SECS)，
+//! 这里的时间戳新鲜度窗口（[`MAX_TIMESTAMP_SKEW_SECS`]，
 //! ±300s）与**出站应答**的验签共用：宿主时钟漂移会把**所有**回调与应答都判成超窗
-//! （[`PayError::StaleNotify`](crate::error::PayError::StaleNotify)），表现成
+//! （[`PayError::StaleNotify`]），表现成
 //! 「全链路忽然都失败」。部署基线要求宿主时钟 **NTP 同步**；`StaleNotify` 的日志
 //! **需要单独告警** —— 它更像「该对时了」的运维信号，不要直接当成攻击结论
 //! （真正的重放只会零星出现，不会与时钟漂移造成的成片失败混淆）。

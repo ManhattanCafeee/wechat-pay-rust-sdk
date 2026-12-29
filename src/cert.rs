@@ -5,25 +5,25 @@
 //! 验签全部失败 —— 也就是订单不发货。
 //!
 //! 微信支付公钥与平台证书的**灰度切换期**又要求反过来：同一商户的回调/应答可能由**公钥**
-//! 或**平台证书**签名，两种都得认。因此 [`PlatformKeys`](crate::cert::PlatformKeys) 里是两张表：
-//! 调用方用 `insert` / [`WechatPay::add_static_platform_key`](crate::pay::WechatPay::add_static_platform_key)
+//! 或**平台证书**签名，两种都得认。因此 [`PlatformKeys`] 里是两张表：
+//! 调用方用 `insert` / [`WechatPay::add_static_platform_key`]
 //! 注入的固定公钥，以及 SDK 自动拉取的平台证书；选键**静态表优先**。
 //!
 //! 本模块提供：
 //!
-//! * [`PlatformKeys`](crate::cert::PlatformKeys) —— `serial_no -> 公钥 PEM` 的两表索引，
+//! * [`PlatformKeys`] —— `serial_no -> 公钥 PEM` 的两表索引，
 //!   支持按 serial 选键；
-//! * [`WechatPay::fetch_platform_keys`](crate::pay::WechatPay::fetch_platform_keys) ——
+//! * [`WechatPay::fetch_platform_keys`] ——
 //!   拉取 `GET /v3/certificates`、逐张解密并建索引（**无状态**，返回给调用方）；
-//! * [`WechatPay::refresh_platform_keys`](crate::pay::WechatPay::refresh_platform_keys) ——
+//! * [`WechatPay::refresh_platform_keys`] ——
 //!   拉取并**只替换轮换表**（注入的静态密钥不受影响；出站应答验签用的就是同一份索引）。
 //!
 //! 轮换表由 SDK 自己维护：每次请求前按 12 小时窗口判断是否该刷新（冷启动时就是首次拉取），
 //! 遇到未知 `Wechatpay-Serial` 会**再刷新一次并重验**；已注入静态密钥且从未拉取过时不预拉
-//! （改为按需，见 [`PlatformKeys::needs_refresh`](crate::cert::PlatformKeys::needs_refresh)）。
-//! 回调验签请用手里的 [`PlatformKeys`](crate::cert::PlatformKeys)：`PlatformKeys::verify_notify`，
+//! （改为按需，见 [`PlatformKeys::needs_refresh`]）。
+//! 回调验签请用手里的 [`PlatformKeys`]：`PlatformKeys::verify_notify`，
 //! 一旦拿到
-//! [`PayError::UnknownPlatformSerial`](crate::error::PayError::UnknownPlatformSerial)
+//! [`PayError::UnknownPlatformSerial`]
 //! 就**立即重新拉取**再重试。
 
 use std::collections::HashMap;
@@ -105,7 +105,7 @@ const REFRESH_WAIT_INTERVAL: Duration = Duration::from_millis(200);
 ///
 /// 刷新是单飞的：同一时刻只有一个请求去打 `/v3/certificates`，其余请求每 200ms 轮询一次
 /// 等它结束（见 `wait_for_refresh`）。预算用
-/// [`WechatPay::with_key_refresh_wait`](crate::pay::WechatPay::with_key_refresh_wait) 覆盖；
+/// [`WechatPay::with_key_refresh_wait`] 覆盖；
 /// 等超预算的请求会拿到 [`PayError::UnknownPlatformSerial`]（消息里带预算毫秒数）——
 /// 对自己发起的业务请求而言这是响亮且保守的失败，不会把没验签的应答当成功。
 pub const DEFAULT_KEY_REFRESH_WAIT: Duration = Duration::from_millis(2000);
@@ -562,7 +562,7 @@ impl WechatPay {
     }
 
     /// 有界等待正在进行的刷新结束：轮询 `in_flight`，预算由
-    /// [`WechatPay::with_key_refresh_wait`](crate::pay::WechatPay::with_key_refresh_wait) 决定。
+    /// [`WechatPay::with_key_refresh_wait`] 决定。
     #[maybe_async_attr]
     async fn wait_for_refresh(&self) -> Result<(), PayError> {
         let budget = self.key_refresh_wait;

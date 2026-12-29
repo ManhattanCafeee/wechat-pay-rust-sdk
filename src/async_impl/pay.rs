@@ -311,7 +311,7 @@ impl WechatPay {
     /// 每次尝试也各自验签（应答是新的，签名自然也是新的）。
     ///
     /// 每次尝试的网关地址按
-    /// [`WechatPay::with_base_urls`](crate::pay::WechatPay::with_base_urls) 轮换
+    /// [`WechatPay::with_base_urls`] 轮换
     /// （未配置备域名时恒为主域名）。
     #[maybe_async_attr]
     pub(crate) async fn request(

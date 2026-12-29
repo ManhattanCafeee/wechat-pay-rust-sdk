@@ -27,17 +27,17 @@
 //!
 //! - 只读接口：超时照常重试（重放纯读没有副作用）
 //! - 写接口（下单 / 关单）与退款：超时**不重试**，由调用方用
-//!   [`PayError::may_have_taken_effect`](crate::error::PayError::may_have_taken_effect)
+//!   [`PayError::may_have_taken_effect`]
 //!   判断后调 `query_order` / `query_refund` 确认
 //!
 //! # 退避为什么分两档
 //!
 //! 退款失败后官方给的节奏是「间隔 1 分钟」再重试，且接口在**失败时**限流只有 6QPS ——
 //! 秒级退避打过去基本是白打，还会加重限流。所以退款单独走分钟级策略
-//! （[`RetryPolicy::for_refund`](crate::retry::RetryPolicy::for_refund)），
+//! （[`RetryPolicy::for_refund`]），
 //! 其余接口走毫秒级。
 //! ⚠ 分钟级退避意味着退款重试会**阻塞到分钟级**，同步调用链里要留意，
-//! 必要时用 [`RetryPolicy::disabled`](crate::retry::RetryPolicy::disabled)
+//! 必要时用 [`RetryPolicy::disabled`]
 //! 关掉并由业务侧异步重试。
 
 use crate::error::PayError;

@@ -1,3 +1,5 @@
+//! 错误类型 [`PayError`] 与三层归类 [`ErrorKind`]。
+
 use crate::response::ErrorResponse;
 
 /// 本 crate 的统一错误类型。
